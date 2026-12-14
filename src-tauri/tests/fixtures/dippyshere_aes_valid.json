@@ -1,0 +1,16 @@
+{
+  "43.90": {
+    "mainKey": "0x9999999999999999999999999999999999999999999999999999999999999999",
+    "dynamicKeys": []
+  },
+  "++Fortnite+Release-44.00-CL-61384392-Windows": {
+    "mainKey": "0xCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+    "dynamicKeys": [
+      {
+        "pakFilename": "pakchunk1002-WindowsClient.pak",
+        "pakGuid": "AAAAAAAA11111111BBBBBBBB22222222",
+        "key": "0xDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+      }
+    ]
+  }
+}

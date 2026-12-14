@@ -1,0 +1,35 @@
+# Node / Frontend
+node_modules/
+dist/
+dist-portable/
+*.local
+
+# Rust / Tauri build outputs
+src-tauri/target/
+src-tauri/embedded/
+src-tauri/WixTools/
+
+# CUE4Parse .NET Bridge build artifacts & vendored upstream clone (restored via scripts/setup-cue4parse.mjs)
+src-tauri/cue4parse-bridge/bin/
+src-tauri/cue4parse-bridge/obj/
+src-tauri/cue4parse-bridge/publish-win-x64/
+src-tauri/cue4parse-bridge/vendor/
+
+# Local SQLite databases, caches, backups & logs
+*.db
+*.db-shm
+*.db-wal
+*.log
+*.bak
+*.tmp
+pipeline_config.json
+oo2core_*.dll
+oodle-data-shared.dll
+
+# OS / Editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.suo
+*.user

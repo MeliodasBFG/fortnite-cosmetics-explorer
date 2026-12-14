@@ -1,0 +1,179 @@
+name: Build & Auto-Release Portable EXE
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: portable-release-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-portable:
+    name: Build Portable Windows EXE & Publish Update
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Run frontend unit tests (Vitest)
+        run: npm test
+
+      - name: Run Rust backend & pipeline tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: Fetch pinned CUE4Parse sources & apply bridge patch
+        run: node scripts/setup-cue4parse.mjs
+
+      - name: Publish self-contained win-x64 Cue4ParseBridge
+        run: |
+          dotnet publish src-tauri/cue4parse-bridge/Cue4ParseBridge.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -p:PublishSingleFile=true `
+            -p:IncludeNativeLibrariesForSelfExtract=true `
+            -p:EnableCompressionInSingleFile=true `
+            -p:DebugType=None -p:DebugSymbols=false `
+            -o src-tauri/cue4parse-bridge/publish-win-x64
+
+      - name: Pack embedded bridge bundle
+        run: node scripts/pack-bridge.mjs
+
+      - name: Build single standalone FortniteCosmeticsExplorer.exe
+        env:
+          FN_GITHUB_REPO: ${{ github.repository }}
+          FN_BUILD_COMMIT: ${{ github.sha }}
+        run: |
+          npx tauri build --no-bundle --features embedded-bridge -- --bin fortnite-cosmetics-explorer
+
+      - name: Prepare release artifacts & latest.json manifest
+        id: artifacts
+        env:
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_SHA_FULL: ${{ github.sha }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-portable | Out-Null
+          $exePath = "dist-portable/FortniteCosmeticsExplorer.exe"
+          Copy-Item -Force "src-tauri/target/release/fortnite-cosmetics-explorer.exe" $exePath
+
+          $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+          $sha256 = (Get-FileHash -Path $exePath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sizeBytes = (Get-Item $exePath).Length
+          $commitSha = $env:GITHUB_SHA_FULL
+          $shortSha = $commitSha.Substring(0, [Math]::Min(7, $commitSha.Length))
+          $commitMsg = (git log -1 --pretty=%s).Trim()
+          $publishedAt = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+
+          $releaseTag = if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $env:GITHUB_REF -replace '^refs/tags/', ''
+          } else {
+            "latest"
+          }
+
+          $manifest = [ordered]@{
+            version       = $pkg.version
+            commitSha     = $commitSha
+            shortSha      = $shortSha
+            commitMessage = $commitMsg
+            publishedAt   = $publishedAt
+            exeUrl        = "https://github.com/$env:GITHUB_REPO/releases/download/$releaseTag/FortniteCosmeticsExplorer.exe"
+            sha256        = $sha256
+            sizeBytes     = $sizeBytes
+            releaseUrl    = "https://github.com/$env:GITHUB_REPO/releases/tag/$releaseTag"
+          }
+          $manifest | ConvertTo-Json -Depth 4 | Set-Content -Path "dist-portable/latest.json" -Encoding UTF8
+
+          "release_tag=$releaseTag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "short_sha=$shortSha" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "version=$($pkg.version)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "sha256=$sha256" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "commit_msg<<FCE_EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          $commitMsg | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "FCE_EOF" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Publish / update GitHub Release for auto-updater
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.artifacts.outputs.release_tag }}
+          SHORT_SHA: ${{ steps.artifacts.outputs.short_sha }}
+          APP_VER: ${{ steps.artifacts.outputs.version }}
+          EXE_SHA256: ${{ steps.artifacts.outputs.sha256 }}
+          COMMIT_MSG: ${{ steps.artifacts.outputs.commit_msg }}
+        run: |
+          $notesLines = @(
+            "## Fortnite Cosmetics Explorer v$env:APP_VER ($env:SHORT_SHA)",
+            "",
+            "**Último cambio:** $env:COMMIT_MSG",
+            "",
+            '- Archivo portátil único autocontenido (sin instalar .NET ni dependencias externas): `FortniteCosmeticsExplorer.exe`',
+            "- SHA-256: ``$env:EXE_SHA256``",
+            "- Las copias existentes de la app detectan y descargan esta actualización automáticamente desde GitHub."
+          )
+          $notesFile = "dist-portable/release-notes.md"
+          [System.IO.File]::WriteAllText($notesFile, ($notesLines -join "`n"), [System.Text.UTF8Encoding]::new($false))
+
+          if ($env:RELEASE_TAG -eq "latest") {
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -f latest ${{ github.sha }}
+            git push -f origin refs/tags/latest
+          }
+
+          $exists = $true
+          try {
+            gh release view $env:RELEASE_TAG *> $null
+            if ($LASTEXITCODE -ne 0) { $exists = $false }
+          } catch {
+            $exists = $false
+          }
+
+          if ($exists) {
+            gh release upload $env:RELEASE_TAG `
+              dist-portable/FortniteCosmeticsExplorer.exe `
+              dist-portable/latest.json `
+              --clobber
+            gh release edit $env:RELEASE_TAG `
+              --title "Fortnite Cosmetics Explorer v$env:APP_VER ($env:SHORT_SHA)" `
+              --notes-file $notesFile `
+              --latest
+          } else {
+            gh release create $env:RELEASE_TAG `
+              dist-portable/FortniteCosmeticsExplorer.exe `
+              dist-portable/latest.json `
+              --title "Fortnite Cosmetics Explorer v$env:APP_VER ($env:SHORT_SHA)" `
+              --notes-file $notesFile `
+              --latest
+          }

@@ -1,0 +1,370 @@
+import * as THREE from 'three';
+import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
+import type { Loaded3DAsset } from './modelLoader';
+
+export interface LockerAttachmentsInput {
+  backpack?: Loaded3DAsset | null;
+  pickaxe?: Loaded3DAsset | null;
+  shoe?: Loaded3DAsset | null;
+  glider?: Loaded3DAsset | null;
+  showPickaxe?: boolean;
+  showGlider?: boolean;
+}
+
+export interface MountedLockerHandle {
+  mountedSlots: {
+    backpack: boolean;
+    pickaxe: boolean;
+    shoe: boolean;
+    glider: boolean;
+  };
+  update: (elapsedSec: number) => void;
+  cleanup: () => void;
+}
+
+interface SkinBoneLookup {
+  bonesByLower: Map<string, THREE.Bone>;
+  restQuatByLower: Map<string, THREE.Quaternion>;
+  innerRoot: THREE.Object3D;
+}
+
+function buildSkinBoneLookup(skinRoot: THREE.Object3D): SkinBoneLookup {
+  const bonesByLower = new Map<string, THREE.Bone>();
+  const restQuatByLower = new Map<string, THREE.Quaternion>();
+
+  skinRoot.updateMatrixWorld(true);
+
+  skinRoot.traverse((obj) => {
+    if ((obj as THREE.Bone).isBone) {
+      const key = obj.name.toLowerCase();
+      if (!bonesByLower.has(key)) {
+        bonesByLower.set(key, obj as THREE.Bone);
+      }
+    }
+    if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
+      const skel = (obj as THREE.SkinnedMesh).skeleton;
+      if (skel) {
+        const tmpMat = new THREE.Matrix4();
+        const tmpPos = new THREE.Vector3();
+        const tmpQuat = new THREE.Quaternion();
+        const tmpScale = new THREE.Vector3();
+        for (let i = 0; i < skel.bones.length; i++) {
+          const bone = skel.bones[i];
+          const key = bone.name.toLowerCase();
+          if (!bonesByLower.has(key)) {
+            bonesByLower.set(key, bone);
+          }
+          if (!restQuatByLower.has(key) && skel.boneInverses[i]) {
+            // Exact bind/rest-pose world orientation of the bone in skin mesh local space
+            tmpMat.copy(skel.boneInverses[i]).invert();
+            tmpMat.decompose(tmpPos, tmpQuat, tmpScale);
+            if (Number.isFinite(tmpQuat.x) && tmpQuat.lengthSq() > 1e-6) {
+              restQuatByLower.set(key, tmpQuat.normalize().clone());
+            }
+          }
+        }
+      }
+    }
+  });
+
+  // `LoadedAuthorizedAsset` wraps the actual normalized GLTF scene as children[0]
+  const innerRoot = skinRoot.children[0] ?? skinRoot;
+  return { bonesByLower, restQuatByLower, innerRoot };
+}
+
+function findFirstBone(
+  lookup: SkinBoneLookup,
+  candidates: string[]
+): { bone: THREE.Bone; restQuat: THREE.Quaternion } | null {
+  for (const name of candidates) {
+    const key = name.toLowerCase();
+    const bone = lookup.bonesByLower.get(key);
+    if (bone) {
+      const restQuat = lookup.restQuatByLower.get(key);
+      if (restQuat) {
+        return { bone, restQuat: restQuat.clone() };
+      }
+      const fallbackQ = new THREE.Quaternion();
+      bone.getWorldQuaternion(fallbackQ);
+      return { bone, restQuat: fallbackQ };
+    }
+  }
+  return null;
+}
+
+function enableShadowsAndNoCull(obj: THREE.Object3D): void {
+  obj.traverse((child) => {
+    if (child.userData) {
+      delete child.userData.__initialRestQuaternion;
+      delete child.userData.__initialRestPosition;
+    }
+    if ((child as THREE.Mesh).isMesh) {
+      const m = child as THREE.Mesh;
+      m.castShadow = true;
+      m.receiveShadow = true;
+      if ((m as THREE.SkinnedMesh).isSkinnedMesh) {
+        m.frustumCulled = false;
+      }
+    }
+  });
+}
+
+/**
+ * Mounts Backpack, Pickaxe, Shoes/Kicks, and Glider simultaneously onto a loaded Fortnite
+ * character skin using exact UE Mannequin skeleton bones & 1:1 Fortnite proportions.
+ */
+export function mountLockerItemsOnSkin(
+  skinRoot: THREE.Object3D,
+  sceneRoot: THREE.Object3D,
+  attachments: LockerAttachmentsInput
+): MountedLockerHandle {
+  const addedCleanups: Array<() => void> = [];
+  const mountedSlots = {
+    backpack: false,
+    pickaxe: false,
+    shoe: false,
+    glider: false,
+  };
+
+  const lookup = buildSkinBoneLookup(skinRoot);
+  const skinBox = new THREE.Box3().setFromObject(skinRoot);
+
+  // 1. Back Bling / Pet Carrier -> spine_05 (fallback spine_04 / spine_03 / spine_02 / chest)
+  if (attachments.backpack) {
+    const target = findFirstBone(lookup, [
+      'spine_05',
+      'spine_04',
+      'spine_03',
+      'spine_02',
+      'upperchest',
+      'chest',
+      'mixamorigspine2',
+    ]);
+    if (target) {
+      const cloned = cloneSkinned(attachments.backpack.scene);
+      enableShadowsAndNoCull(cloned);
+
+      // Counter-rotate UE spine bone twist so backpack sits upright facing backward (-Z)
+      const pivot = new THREE.Group();
+      pivot.name = 'LockerSlot_Backpack';
+      pivot.quaternion.copy(target.restQuat).invert();
+
+      // Adapt Z depth for broad/round skins (e.g. Po) so back blings & pets never sink into torso
+      const spineWorld = new THREE.Vector3();
+      target.bone.getWorldPosition(spineWorld);
+      const backDepth = Number.isFinite(skinBox.min.z)
+        ? Math.min(-0.055, Math.max(-0.22, (skinBox.min.z - spineWorld.z) * 0.72))
+        : -0.055;
+
+      const offsetGroup = new THREE.Group();
+      offsetGroup.position.set(0, 0.02, backDepth);
+      offsetGroup.add(cloned);
+      pivot.add(offsetGroup);
+
+      target.bone.add(pivot);
+      mountedSlots.backpack = true;
+      addedCleanups.push(() => {
+        target.bone.remove(pivot);
+      });
+    }
+  }
+
+  // 2. Pickaxe -> weapon_r (fallback hand_r / RightHand) + optional Dual-Wield offhand on weapon_l
+  if (attachments.pickaxe && attachments.showPickaxe !== false) {
+    const rightTarget = findFirstBone(lookup, [
+      'weapon_r',
+      'hand_r',
+      'righthand',
+      'mixamorigrighthand',
+      'r_hand',
+    ]);
+    if (rightTarget) {
+      const cloned = cloneSkinned(attachments.pickaxe.scene);
+      enableShadowsAndNoCull(cloned);
+
+      // Detect dual-wield pickaxes that export two distinct weapon meshes (main + offhand)
+      const leftTarget = findFirstBone(lookup, [
+        'weapon_l',
+        'hand_l',
+        'lefthand',
+        'mixamoriglefthand',
+        'l_hand',
+      ]);
+      const meshChildren: THREE.Mesh[] = [];
+      cloned.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          meshChildren.push(obj as THREE.Mesh);
+        }
+      });
+      const offhandMesh =
+        leftTarget && meshChildren.length >= 2
+          ? meshChildren.find((m) =>
+              /offhand|_l$|_left|left_|dual_l/i.test(m.name)
+            ) ?? null
+          : null;
+
+      if (offhandMesh && leftTarget) {
+        // Detach offhand mesh from right-hand clone and mount cleanly onto left hand
+        const leftClone = cloneSkinned(attachments.pickaxe.scene);
+        enableShadowsAndNoCull(leftClone);
+        const offhandName = offhandMesh.name;
+        cloned.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh && obj.name === offhandName) {
+            obj.visible = false;
+          }
+        });
+        leftClone.traverse((obj) => {
+          if ((obj as THREE.Mesh).isMesh && obj.name !== offhandName) {
+            obj.visible = false;
+          }
+        });
+
+        const pivotL = new THREE.Group();
+        pivotL.name = 'LockerSlot_PickaxeLeft';
+        pivotL.quaternion.copy(leftTarget.restQuat).invert();
+
+        const gripL = new THREE.Group();
+        gripL.rotation.set(Math.PI * 0.34, -0.1, -0.18);
+        gripL.position.set(0.02, 0.02, 0.04);
+        gripL.add(leftClone);
+        pivotL.add(gripL);
+
+        leftTarget.bone.add(pivotL);
+        addedCleanups.push(() => {
+          leftTarget.bone.remove(pivotL);
+        });
+      }
+
+      const pivot = new THREE.Group();
+      pivot.name = 'LockerSlot_Pickaxe';
+      pivot.quaternion.copy(rightTarget.restQuat).invert();
+
+      // Natural Fortnite right-hand grip angle: positive X tilts +Y blade FORWARD (+Z) & UP (+Y),
+      // positive Z tilts slightly outward (-X) away from wide torsos (e.g. Po).
+      const grip = new THREE.Group();
+      grip.rotation.set(Math.PI * 0.34, 0.1, 0.18);
+      grip.position.set(-0.02, 0.02, 0.04);
+      grip.add(cloned);
+      pivot.add(grip);
+
+      rightTarget.bone.add(pivot);
+      mountedSlots.pickaxe = true;
+      addedCleanups.push(() => {
+        rightTarget.bone.remove(pivot);
+      });
+    }
+  }
+
+  // 3. Shoes / Kicks -> Fortnite CosmeticShoes share the exact UE Mannequin skeleton
+  //    (root, pelvis, thigh_l/r, calf_l/r, foot_l/r, ball_l/r). Rebinding the Shoe
+  //    SkinnedMesh directly onto the Skin's matching bones makes both shoes track
+  //    every jump, kick, and toe bend in real time!
+  if (attachments.shoe) {
+    const cloned = cloneSkinned(attachments.shoe.scene);
+    enableShadowsAndNoCull(cloned);
+
+    let boundSkinnedCount = 0;
+    cloned.traverse((child) => {
+      if ((child as THREE.SkinnedMesh).isSkinnedMesh) {
+        const sm = child as THREE.SkinnedMesh;
+        const origSkel = sm.skeleton;
+        if (origSkel && origSkel.bones.length > 0) {
+          let matched = 0;
+          const mappedBones = origSkel.bones.map((sb) => {
+            const skinBone = lookup.bonesByLower.get(sb.name.toLowerCase());
+            if (skinBone) {
+              matched++;
+              return skinBone;
+            }
+            return sb;
+          });
+          if (matched >= 2) {
+            const inverses = origSkel.boneInverses.map((m) => m.clone());
+            const sharedSkeleton = new THREE.Skeleton(mappedBones, inverses);
+            sm.bind(sharedSkeleton, sm.bindMatrix.clone());
+            boundSkinnedCount++;
+          }
+        }
+      }
+    });
+
+    if (boundSkinnedCount > 0) {
+      const shoeWrapper = new THREE.Group();
+      shoeWrapper.name = 'LockerSlot_Shoes';
+      // Slight scale boost (1.03) avoids z-fighting against base skin sneakers
+      shoeWrapper.scale.setScalar(1.025);
+      shoeWrapper.add(cloned);
+      lookup.innerRoot.add(shoeWrapper);
+      mountedSlots.shoe = true;
+      addedCleanups.push(() => {
+        lookup.innerRoot.remove(shoeWrapper);
+      });
+    } else {
+      // Static fallback: place at floor level aligned with feet
+      const shoeFallback = new THREE.Group();
+      shoeFallback.name = 'LockerSlot_ShoesStatic';
+      shoeFallback.add(cloned);
+      lookup.innerRoot.add(shoeFallback);
+      mountedSlots.shoe = true;
+      addedCleanups.push(() => {
+        lookup.innerRoot.remove(shoeFallback);
+      });
+    }
+  }
+
+  // 4. Glider -> hovering showcase canopy cleanly framed right above the character
+  let gliderPivot: THREE.Group | null = null;
+  let gliderBaseY = 1.92;
+  if (attachments.glider && attachments.showGlider !== false) {
+    const cloned = cloneSkinned(attachments.glider.scene);
+    enableShadowsAndNoCull(cloned);
+
+    const gBox = new THREE.Box3().setFromObject(cloned);
+    const gSize = new THREE.Vector3();
+    const gCenter = new THREE.Vector3();
+    gBox.getSize(gSize);
+    gBox.getCenter(gCenter);
+    const maxDim = Math.max(gSize.x, gSize.y, gSize.z);
+    if (maxDim > 0.001) {
+      const targetSpan = 1.85;
+      const scale = Math.min(1.22, targetSpan / maxDim);
+      cloned.scale.multiplyScalar(scale);
+      cloned.position.set(-gCenter.x * scale, -gBox.min.y * scale, -gCenter.z * scale);
+    }
+
+    const skinTopY = Number.isFinite(skinBox.max.y) ? Math.min(2.0, Math.max(1.3, skinBox.max.y)) : 1.78;
+    gliderBaseY = Math.max(1.78, skinTopY + 0.15);
+
+    gliderPivot = new THREE.Group();
+    gliderPivot.name = 'LockerSlot_Glider';
+    gliderPivot.position.set(0, gliderBaseY, -0.14);
+    gliderPivot.rotation.set(0.09, 0, 0);
+    gliderPivot.add(cloned);
+    sceneRoot.add(gliderPivot);
+    mountedSlots.glider = true;
+
+    const pivotRef = gliderPivot;
+    addedCleanups.push(() => {
+      sceneRoot.remove(pivotRef);
+    });
+  }
+
+  return {
+    mountedSlots,
+    update: (elapsedSec: number) => {
+      if (gliderPivot) {
+        gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;
+        gliderPivot.rotation.z = Math.sin(elapsedSec * 1.1) * 0.045;
+      }
+    },
+    cleanup: () => {
+      for (const fn of addedCleanups) {
+        try {
+          fn();
+        } catch {
+          // ignore cleanup edge cases
+        }
+      }
+    },
+  };
+}

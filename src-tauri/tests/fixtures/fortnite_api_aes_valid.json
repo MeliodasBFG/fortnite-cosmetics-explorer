@@ -1,0 +1,20 @@
+{
+  "status": 200,
+  "data": {
+    "build": "++Fortnite+Release-44.00-CL-61384392-Windows",
+    "mainKey": "0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "dynamicKeys": [
+      {
+        "pakFilename": "pakchunk1001-WindowsClient.pak",
+        "pakGuid": "11111111222222223333333344444444",
+        "key": "0xBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+      },
+      {
+        "pakFilename": "pakchunk_bad_len-WindowsClient.pak",
+        "pakGuid": "55555555666666667777777788888888",
+        "key": "0x1234567890ABCDEF"
+      }
+    ],
+    "updated": "2026-12-10T00:00:00Z"
+  }
+}

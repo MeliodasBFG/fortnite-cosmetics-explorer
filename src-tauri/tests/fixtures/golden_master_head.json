@@ -1,0 +1,288 @@
+{
+  "allItems": [
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "boogie down | boogiedown",
+      "description": "Canonical fixture description for Boogie Down",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "EID_BoogieDown",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": false,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "Boogie Down",
+      "nameEn": "Boogie Down",
+      "rarityDisplay": "epic",
+      "rarityValue": "epic",
+      "seriesBackend": null,
+      "seriesCategory": "Sin serie identificada",
+      "seriesColors": [],
+      "seriesDisplay": null,
+      "seriesSource": "unclassified",
+      "setBackend": null,
+      "setText": null,
+      "setValue": null,
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaDance",
+      "typeDisplay": "Gesto",
+      "typeValue": "emote",
+      "variants": []
+    },
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "escudo escudero | squire shield | escudoescudero | squireshield | fort knights",
+      "description": "Canonical fixture description for Squire Shield",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "BID_001_BlueSquire",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": false,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "Escudo escudero",
+      "nameEn": "Squire Shield",
+      "rarityDisplay": "rare",
+      "rarityValue": "rare",
+      "seriesBackend": null,
+      "seriesCategory": "Sin serie identificada",
+      "seriesColors": [],
+      "seriesDisplay": null,
+      "seriesSource": "unclassified",
+      "setBackend": "FortKnights",
+      "setText": "Part of the Fort Knights set.",
+      "setValue": "Fort Knights",
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaBackpack",
+      "typeDisplay": "Accesorio mochilero",
+      "typeValue": "backpack",
+      "variants": []
+    },
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "gg",
+      "description": "Canonical fixture description for GG",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "SPID_001_GG",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": false,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "GG",
+      "nameEn": "GG",
+      "rarityDisplay": "uncommon",
+      "rarityValue": "uncommon",
+      "seriesBackend": null,
+      "seriesCategory": "Sin serie identificada",
+      "seriesColors": [],
+      "seriesDisplay": null,
+      "seriesSource": "unclassified",
+      "setBackend": null,
+      "setText": null,
+      "setValue": null,
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaSpray",
+      "typeDisplay": "Grafiti",
+      "typeValue": "spray",
+      "variants": []
+    },
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "pico arcoiris | rainbow smash | picoarcoiris | rainbowsmash | sunshine rainbows",
+      "description": "Canonical fixture description for Rainbow Smash",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "Pickaxe_ID_015_Brite",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": false,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "Pico arcoíris",
+      "nameEn": "Rainbow Smash",
+      "rarityDisplay": "epic",
+      "rarityValue": "epic",
+      "seriesBackend": null,
+      "seriesCategory": "Sin serie identificada",
+      "seriesColors": [],
+      "seriesDisplay": null,
+      "seriesSource": "unclassified",
+      "setBackend": "Sunshine&Rainbows",
+      "setText": "Part of the Sunshine & Rainbows set.",
+      "setValue": "Sunshine & Rainbows",
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaPickaxe",
+      "typeDisplay": "Pico",
+      "typeValue": "pickaxe",
+      "variants": []
+    },
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "son goku | songoku | dragon ball | goku kakaroto kakarot dragon ball | series de peliculas y television",
+      "description": "Canonical fixture description for Son Goku",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "CID_A_406_Athena_Commando_M_Stamina",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": true,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "Son Goku",
+      "nameEn": "Son Goku",
+      "rarityDisplay": "legendary",
+      "rarityValue": "legendary",
+      "seriesBackend": null,
+      "seriesCategory": "Series de películas y televisión",
+      "seriesColors": [],
+      "seriesDisplay": null,
+      "seriesSource": "verified_set",
+      "setBackend": "DragonBall",
+      "setText": "Part of the Dragon Ball set.",
+      "setValue": "Dragon Ball",
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaCharacter",
+      "typeDisplay": "Traje",
+      "typeValue": "outfit",
+      "variants": []
+    },
+    {
+      "addedAt": "2025-01-01T00:00:00Z",
+      "aliasesText": "spider-man | spider man | spiderman | spiderman spidey hombre arana peter parker | series de marvel",
+      "description": "Canonical fixture description for Spider-Man",
+      "featuredUrl": null,
+      "iconUrl": null,
+      "id": "CID_A_298_Athena_Commando_M_ParallelComic",
+      "introChapter": "3",
+      "introSeason": "1",
+      "introText": "Chapter 3, Season 1",
+      "isFavorite": false,
+      "isNew": false,
+      "legoUrl": null,
+      "metaTags": [
+        "Cosmetics.Source.BattlePass"
+      ],
+      "name": "Spider-Man",
+      "nameEn": "Spider-Man",
+      "rarityDisplay": "marvel",
+      "rarityValue": "marvel",
+      "seriesBackend": "MarvelSeries",
+      "seriesCategory": "Series de Marvel",
+      "seriesColors": [],
+      "seriesDisplay": "MarvelSeries",
+      "seriesSource": "api_series",
+      "setBackend": "Spider-Man",
+      "setText": "Part of the Spider-Man set.",
+      "setValue": "Spider-Man",
+      "showcaseVideo": null,
+      "smallIconUrl": null,
+      "typeBackend": "AthenaCharacter",
+      "typeDisplay": "Traje",
+      "typeValue": "outfit",
+      "variants": [
+        {
+          "channel": "Material",
+          "options": [
+            {
+              "image": null,
+              "name": "Symbiote Suit",
+              "tag": "Mat1"
+            },
+            {
+              "image": null,
+              "name": "Future Foundation",
+              "tag": "Mat2"
+            }
+          ],
+          "type": "STYLE"
+        }
+      ]
+    }
+  ],
+  "allTotal": 6,
+  "gokuSearchIds": [
+    "CID_A_406_Athena_Commando_M_Stamina"
+  ],
+  "newlyAdded": 6,
+  "schemaVersion": 1,
+  "spiderSearchIds": [
+    "CID_A_298_Athena_Commando_M_ParallelComic"
+  ],
+  "stats": {
+    "accessoriesCount": 1,
+    "backpacksCount": 1,
+    "emotesCount": 1,
+    "newCosmeticsCount": 1,
+    "pickaxesCount": 1,
+    "seriesBreakdown": [
+      {
+        "category": "Series de Marvel",
+        "count": 1
+      },
+      {
+        "category": "Series de DC",
+        "count": 0
+      },
+      {
+        "category": "Leyendas de videojuegos",
+        "count": 0
+      },
+      {
+        "category": "Star Wars",
+        "count": 0
+      },
+      {
+        "category": "Icon Series",
+        "count": 0
+      },
+      {
+        "category": "Series de películas y televisión",
+        "count": 1
+      },
+      {
+        "category": "Originales de Fortnite",
+        "count": 0
+      },
+      {
+        "category": "Otras colaboraciones",
+        "count": 0
+      },
+      {
+        "category": "Sin serie identificada",
+        "count": 4
+      }
+    ],
+    "skinsCount": 2,
+    "totalCosmetics": 6
+  },
+  "upserted": 6
+}

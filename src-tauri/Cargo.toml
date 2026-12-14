@@ -1,0 +1,42 @@
+[package]
+name = "fortnite-cosmetics-explorer"
+version = "1.1.0"
+description = "Explorador de cosméticos 3D y estudio de combinaciones para Fortnite en Windows 10/11"
+authors = ["Fortnite Cosmetics Explorer"]
+edition = "2021"
+default-run = "fortnite-cosmetics-explorer"
+
+[lib]
+name = "fortnite_cosmetics_explorer_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[[bin]]
+name = "keys"
+path = "src/bin/keys.rs"
+
+[features]
+default = []
+embedded-bridge = ["dep:flate2"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-notification = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "gzip"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+walkdir = "2"
+chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
+dirs = "5"
+uuid = { version = "1", features = ["v4"] }
+flate2 = { version = "1.1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"

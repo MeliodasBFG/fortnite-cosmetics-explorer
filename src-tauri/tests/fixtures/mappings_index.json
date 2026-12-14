@@ -1,0 +1,18 @@
+[
+  {
+    "url": "https://fixture.local/mappings/44.00-ue58.usmap",
+    "fileName": "++Fortnite+Release-44.00-CL-61384392-Windows.usmap",
+    "meta": {
+      "version": "++Fortnite+Release-44.00-CL-61384392-Windows",
+      "compressionMethod": "None"
+    }
+  },
+  {
+    "url": "https://fixture.local/mappings/43.90-ue57.usmap",
+    "fileName": "++Fortnite+Release-43.90-CL-60000000-Windows.usmap",
+    "meta": {
+      "version": "++Fortnite+Release-43.90-CL-60000000-Windows",
+      "compressionMethod": "None"
+    }
+  }
+]
