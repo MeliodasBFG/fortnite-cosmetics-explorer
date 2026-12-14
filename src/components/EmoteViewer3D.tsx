@@ -937,7 +937,7 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
         {/* Top 4-State Badge + 6-Tier Quality (completely hidden when HUD is off) */}
         {!hudHidden && (
           <div className="absolute top-3 left-3 right-3 flex items-start justify-between gap-2 pointer-events-none z-10">
-            <div className="pointer-events-auto flex flex-col gap-1.5 max-w-[64%]">
+            <div className="pointer-events-auto flex flex-col gap-1.5 min-w-0 max-w-[54%]">
               <div className="flex items-center gap-1.5 flex-wrap">
                 <EmoteStatusBadge state={emoteState} />
                 <QualityTierBadge
@@ -1026,33 +1026,33 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
               )}
             </div>
 
-            <div className="pointer-events-auto flex flex-col items-end gap-2 shrink-0">
-              <div className="flex items-center gap-1.5 flex-wrap justify-end">
+            <div className="pointer-events-auto flex flex-col items-end gap-2 min-w-0 max-w-[46%]">
+              <div className="flex items-center gap-1.5 flex-wrap justify-end max-w-full">
                 <button
                   onClick={togglePlatform}
-                  className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors ${
+                  className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors whitespace-nowrap ${
                     showPlatform
                       ? 'bg-slate-950/85 hover:bg-slate-800 border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white'
                       : 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-400/60 text-violet-100'
                   }`}
                   title={showPlatform ? 'Quitar plataforma del visor 3D' : 'Mostrar plataforma del visor 3D'}
                 >
-                  <Disc className={`w-3.5 h-3.5 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
+                  <Disc className={`w-3.5 h-3.5 shrink-0 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
                   <span className="hidden sm:inline">
                     {showPlatform ? 'Sin plataforma' : 'Mostrar plataforma'}
                   </span>
                 </button>
                 <button
                   onClick={hideHud}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                   title={`Ocultar todo el HUD y dejar solo el modelo 3D (pulsa ${exitHotkeyLabel} para volver)`}
                 >
-                  <EyeOff className="w-3.5 h-3.5 text-cyan-400" />
+                  <EyeOff className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                   <span className="hidden sm:inline">Ocultar HUD</span>
                 </button>
                 <button
                   onClick={toggleFullscreen}
-                  className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                   title={
                     isFullscreen
                       ? `Salir de pantalla completa (${exitHotkeyLabel})`
@@ -1061,12 +1061,12 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
                 >
                   {isFullscreen ? (
                     <>
-                      <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
+                      <Minimize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                       <span>Salir</span>
                     </>
                   ) : (
                     <>
-                      <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+                      <Maximize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                       <span className="hidden sm:inline">Pantalla completa</span>
                     </>
                   )}

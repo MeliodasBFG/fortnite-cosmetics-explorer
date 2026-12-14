@@ -46,6 +46,11 @@ import {
   type MountedLockerHandle,
 } from '../three/lockerAttachments';
 import {
+  analyzePickaxeGeometry,
+  PickaxeSwingVfxController,
+  type PickaxeGeometryInfo,
+} from '../three/pickaxeSwingVfx';
+import {
   captureThreePngDataUrl,
   type PngCaptureOptions,
   type StudioCaptureHandle,
@@ -141,6 +146,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   const anchorRef = useRef<THREE.Group | null>(null);
   const standaloneAnchorRef = useRef<THREE.Group | null>(null);
   const standaloneSwingTimerRef = useRef<number>(0);
+  const standalonePickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
+  const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
   const standaloneKindRef = useRef<'backpack' | 'pickaxe' | 'shoe' | 'glider' | null>(null);
   const skeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
@@ -263,6 +270,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     const standaloneAnchor = new THREE.Group();
     scene.add(standaloneAnchor);
     standaloneAnchorRef.current = standaloneAnchor;
+    const pickaxeVfx = new PickaxeSwingVfxController(scene);
+    pickaxeVfxRef.current = pickaxeVfx;
 
     if (captureHandleRef) {
       captureHandleRef.current = {
@@ -301,28 +310,51 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
           standaloneSwingTimerRef.current = Math.max(0, standaloneSwingTimerRef.current - dt);
           const totalDur = 0.56;
           const p = 1 - standaloneSwingTimerRef.current / totalDur;
-          // Crisp Fortnite pickaxe swing: quick wind-up back -> snappy diagonal chop -> smooth return
+          const edgeAlongX = standalonePickaxeGeomRef.current?.edgeAlongX ?? false;
+          // Edge-aware Fortnite pickaxe / sword swing: blade cutting edge ALWAYS leads!
           let pitch = 0;
           let roll = 0;
           let yaw = 0;
-          if (p < 0.24) {
-            const t = p / 0.24;
-            const e = 1 - Math.pow(1 - t, 2);
-            pitch = -0.58 * e;
-            roll = 0.35 * e;
-            yaw = -0.35 * e;
-          } else if (p < 0.55) {
-            const t = (p - 0.24) / 0.31;
-            const e = t * t * (3 - 2 * t);
-            pitch = -0.58 + 1.85 * e;
-            roll = 0.35 - 0.92 * e;
-            yaw = -0.35 + 0.85 * e;
+          if (edgeAlongX) {
+            if (p < 0.24) {
+              const t = p / 0.24;
+              const e = 1 - Math.pow(1 - t, 2);
+              roll = 0.62 * e;
+              yaw = -0.28 * e;
+              pitch = -0.18 * e;
+            } else if (p < 0.55) {
+              const t = (p - 0.24) / 0.31;
+              const e = t * t * (3 - 2 * t);
+              roll = 0.62 - 1.82 * e;
+              yaw = -0.28 + 0.68 * e;
+              pitch = -0.18 + 0.44 * e;
+            } else {
+              const t = (p - 0.55) / 0.45;
+              const e = 1 - Math.pow(1 - t, 3);
+              roll = -1.2 * (1 - e);
+              yaw = 0.4 * (1 - e);
+              pitch = 0.26 * (1 - e);
+            }
           } else {
-            const t = (p - 0.55) / 0.45;
-            const e = 1 - Math.pow(1 - t, 3);
-            pitch = 1.27 * (1 - e);
-            roll = -0.57 * (1 - e);
-            yaw = 0.5 * (1 - e);
+            if (p < 0.24) {
+              const t = p / 0.24;
+              const e = 1 - Math.pow(1 - t, 2);
+              pitch = -0.58 * e;
+              roll = 0.35 * e;
+              yaw = -0.35 * e;
+            } else if (p < 0.55) {
+              const t = (p - 0.24) / 0.31;
+              const e = t * t * (3 - 2 * t);
+              pitch = -0.58 + 1.85 * e;
+              roll = 0.35 - 0.92 * e;
+              yaw = -0.35 + 0.85 * e;
+            } else {
+              const t = (p - 0.55) / 0.45;
+              const e = 1 - Math.pow(1 - t, 3);
+              pitch = 1.27 * (1 - e);
+              roll = -0.57 * (1 - e);
+              yaw = 0.5 * (1 - e);
+            }
           }
           sa.rotation.set(pitch, yaw, roll);
         } else if (standaloneKindRef.current === 'glider') {
@@ -333,6 +365,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
           sa.position.y = 0;
         }
       }
+      pickaxeVfxRef.current?.update(dt);
       controls.update();
       renderer.render(scene, camera);
     };
@@ -355,6 +388,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       if (captureHandleRef) captureHandleRef.current = null;
       effectsCtrlRef.current?.dispose();
       effectsCtrlRef.current = null;
+      pickaxeVfxRef.current?.dispose();
+      pickaxeVfxRef.current = null;
       mountedPropsRef.current?.cleanup();
       mountedPropsRef.current = null;
       mountedLockerRef.current?.cleanup();
@@ -541,6 +576,10 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
         }
         standaloneAnchor.add(cloned);
         standaloneKindRef.current = chosenSlot;
+        standalonePickaxeGeomRef.current =
+          chosenSlot === 'pickaxe'
+            ? analyzePickaxeGeometry(standaloneAnchor, chosenEntry.cosmetic.name)
+            : null;
 
         const pal = getRarityPalette(chosenEntry.cosmetic.rarityValue, chosenEntry.cosmetic.seriesColors);
         if (rimLightRef.current) rimLightRef.current.color.set(pal.accentHex);
@@ -556,6 +595,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     const input: LockerAttachmentsInput = {
       backpack: lockerSources.backpack?.asset ?? null,
       pickaxe: lockerSources.pickaxe?.asset ?? null,
+      pickaxeName: lockerSources.pickaxe?.cosmetic.name,
       shoe: lockerSources.shoe?.asset ?? null,
       glider: lockerSources.glider?.asset ?? null,
       showPickaxe: lockerSources.showPickaxe !== false,
@@ -612,8 +652,18 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
 
     const activeRoot = activeRootRef.current;
     if (!activeRoot) {
-      // Standalone pickaxe swing arc when no skin is equipped
+      // Standalone pickaxe swing arc + real-time 3D slash VFX when no skin is equipped
       standaloneSwingTimerRef.current = 0.56;
+      if (standaloneAnchorRef.current && pickaxeVfxRef.current) {
+        const geom =
+          standalonePickaxeGeomRef.current ??
+          analyzePickaxeGeometry(
+            standaloneAnchorRef.current,
+            lockerSources?.pickaxe?.cosmetic.name
+          );
+        standalonePickaxeGeomRef.current = geom;
+        pickaxeVfxRef.current.trigger(standaloneAnchorRef.current, geom, 0.56);
+      }
       return;
     }
 
@@ -638,6 +688,20 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     swingAction.clampWhenFinished = false;
     swingAction.reset().play();
     swingMixerRef.current = swingMixer;
+
+    // Trigger real-time 3D pickaxe slash trail + impact spark VFX synced to the swing clip!
+    if (
+      pickaxeVfxRef.current &&
+      mountedLockerRef.current?.pickaxeObject &&
+      mountedLockerRef.current?.pickaxeGeomInfo
+    ) {
+      const clipDur = Math.min(0.95, Math.max(0.45, retargetedSwing.duration || 0.62));
+      pickaxeVfxRef.current.trigger(
+        mountedLockerRef.current.pickaxeObject,
+        mountedLockerRef.current.pickaxeGeomInfo,
+        clipDur
+      );
+    }
 
     const onFinished = () => {
       swingMixer.removeEventListener('finished', onFinished);
@@ -794,7 +858,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       {/* Top HUD with BOTH explicit 4-state badges (completely hidden when HUD is off) */}
       {!hudHidden && (
         <div className="absolute top-3 left-3 right-3 flex items-start justify-between gap-2 pointer-events-none z-10">
-          <div className="pointer-events-auto space-y-1.5 max-w-[65%]">
+          <div className="pointer-events-auto space-y-1.5 min-w-0 max-w-[54%]">
             {title && (
               <div className="inline-block px-2.5 py-0.5 rounded-md bg-violet-600/35 border border-violet-400/50 text-[10px] font-bold uppercase tracking-wider text-violet-200">
                 {title}
@@ -841,19 +905,19 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             </div>
           </div>
 
-          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end shrink-0">
+          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end min-w-0 max-w-[46%]">
             {report && (
               <div
-                className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 ${
+                className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 whitespace-nowrap ${
                   report.compatible
                     ? 'bg-emerald-950/90 border-emerald-500/40 text-emerald-300'
                     : 'bg-rose-950/95 border-rose-500/60 text-rose-200'
                 }`}
               >
                 {report.compatible ? (
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
                 ) : (
-                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 )}
                 <span>
                   {report.compatible ? `Compatible ${report.compatibilityScore}%` : 'Incompatible'}
@@ -862,29 +926,29 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             )}
             <button
               onClick={togglePlatform}
-              className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors ${
+              className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors whitespace-nowrap ${
                 showPlatform
                   ? 'bg-slate-950/85 hover:bg-slate-800 border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white'
                   : 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-400/60 text-violet-100'
               }`}
               title={showPlatform ? 'Quitar plataforma del visor 3D' : 'Mostrar plataforma del visor 3D'}
             >
-              <Disc className={`w-3.5 h-3.5 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
+              <Disc className={`w-3.5 h-3.5 shrink-0 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
               <span className="hidden sm:inline">
                 {showPlatform ? 'Sin plataforma' : 'Mostrar plataforma'}
               </span>
             </button>
             <button
               onClick={hideHud}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+              className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
               title={`Ocultar todo el HUD y dejar solo el modelo 3D (pulsa ${exitHotkeyLabel} para volver)`}
             >
-              <EyeOff className="w-3.5 h-3.5 text-cyan-400" />
+              <EyeOff className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
               <span className="hidden sm:inline">Ocultar HUD</span>
             </button>
             <button
               onClick={toggleFullscreen}
-              className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+              className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
               title={
                 isFullscreen
                   ? `Salir de pantalla completa (${exitHotkeyLabel})`
@@ -893,12 +957,12 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             >
               {isFullscreen ? (
                 <>
-                  <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
+                  <Minimize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                   <span>Salir</span>
                 </>
               ) : (
                 <>
-                  <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+                  <Maximize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                   <span className="hidden sm:inline">Pantalla completa</span>
                 </>
               )}

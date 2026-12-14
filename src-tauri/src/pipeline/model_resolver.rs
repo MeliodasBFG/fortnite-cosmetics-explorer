@@ -71,22 +71,23 @@ pub fn normalize_variant_tags(tags: &[String]) -> Vec<String> {
 pub fn effective_cache_asset_key(asset_path: &str, type_value: &str, variant_tags: &[String]) -> String {
     let norm_variants = normalize_variant_tags(variant_tags);
     let is_fx_v2 = matches!(type_value, "emote" | "toy");
+    let is_pet_v2 = matches!(type_value, "pet" | "petcarrier")
+        || asset_path.to_ascii_lowercase().contains("petcarrier");
+    let base_key = if is_fx_v2 {
+        format!("{}#fxv2", asset_path)
+    } else if is_pet_v2 {
+        format!("{}#petv2", asset_path)
+    } else {
+        asset_path.to_string()
+    };
     if norm_variants.is_empty() {
-        if is_fx_v2 {
-            format!("{}#fxv2", asset_path)
-        } else {
-            asset_path.to_string()
-        }
+        base_key
     } else {
         let suffix: Vec<String> = norm_variants
             .iter()
             .map(|v| v.to_ascii_lowercase())
             .collect();
-        if is_fx_v2 {
-            format!("{}#fxv2#v={}", asset_path, suffix.join(","))
-        } else {
-            format!("{}#v={}", asset_path, suffix.join(","))
-        }
+        format!("{}#v={}", base_key, suffix.join(","))
     }
 }
 

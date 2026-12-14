@@ -1,10 +1,12 @@
 import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { Loaded3DAsset } from './modelLoader';
+import { analyzePickaxeGeometry, type PickaxeGeometryInfo } from './pickaxeSwingVfx';
 
 export interface LockerAttachmentsInput {
   backpack?: Loaded3DAsset | null;
   pickaxe?: Loaded3DAsset | null;
+  pickaxeName?: string;
   shoe?: Loaded3DAsset | null;
   glider?: Loaded3DAsset | null;
   showPickaxe?: boolean;
@@ -18,6 +20,8 @@ export interface MountedLockerHandle {
     shoe: boolean;
     glider: boolean;
   };
+  pickaxeObject: THREE.Object3D | null;
+  pickaxeGeomInfo: PickaxeGeometryInfo | null;
   update: (elapsedSec: number) => void;
   cleanup: () => void;
 }
@@ -125,6 +129,8 @@ export function mountLockerItemsOnSkin(
     shoe: false,
     glider: false,
   };
+  let pickaxeObject: THREE.Object3D | null = null;
+  let pickaxeGeomInfo: PickaxeGeometryInfo | null = null;
 
   const lookup = buildSkinBoneLookup(skinRoot);
   const skinBox = new THREE.Box3().setFromObject(skinRoot);
@@ -203,6 +209,11 @@ export function mountLockerItemsOnSkin(
             ) ?? null
           : null;
 
+      // Analyze blade/head geometry so swords & axes ALWAYS lead with their sharp cutting edge
+      // rather than slapping with the flat face during forward/diagonal swings!
+      const geomInfo = analyzePickaxeGeometry(cloned, attachments.pickaxeName);
+      const edgeYawOffset = geomInfo.edgeAlongX ? Math.PI * 0.5 : 0;
+
       if (offhandMesh && leftTarget) {
         // Detach offhand mesh from right-hand clone and mount cleanly onto left hand
         const leftClone = cloneSkinned(attachments.pickaxe.scene);
@@ -224,7 +235,7 @@ export function mountLockerItemsOnSkin(
         pivotL.quaternion.copy(leftTarget.restQuat).invert();
 
         const gripL = new THREE.Group();
-        gripL.rotation.set(Math.PI * 0.34, -0.1, -0.18);
+        gripL.rotation.set(Math.PI * 0.34, -0.1 - edgeYawOffset, -0.18);
         gripL.position.set(0.02, 0.02, 0.04);
         gripL.add(leftClone);
         pivotL.add(gripL);
@@ -240,14 +251,17 @@ export function mountLockerItemsOnSkin(
       pivot.quaternion.copy(rightTarget.restQuat).invert();
 
       // Natural Fortnite right-hand grip angle: positive X tilts +Y blade FORWARD (+Z) & UP (+Y),
-      // positive Z tilts slightly outward (-X) away from wide torsos (e.g. Po).
+      // positive Z tilts slightly outward (-X) away from wide torsos (e.g. Po),
+      // and edgeYawOffset rotates blades whose cutting edge is along ±X by 90° so the edge leads!
       const grip = new THREE.Group();
-      grip.rotation.set(Math.PI * 0.34, 0.1, 0.18);
+      grip.rotation.set(Math.PI * 0.34, 0.1 + edgeYawOffset, 0.18);
       grip.position.set(-0.02, 0.02, 0.04);
       grip.add(cloned);
       pivot.add(grip);
 
       rightTarget.bone.add(pivot);
+      pickaxeObject = cloned;
+      pickaxeGeomInfo = geomInfo;
       mountedSlots.pickaxe = true;
       addedCleanups.push(() => {
         rightTarget.bone.remove(pivot);
@@ -351,6 +365,8 @@ export function mountLockerItemsOnSkin(
 
   return {
     mountedSlots,
+    pickaxeObject,
+    pickaxeGeomInfo,
     update: (elapsedSec: number) => {
       if (gliderPivot) {
         gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;

@@ -141,7 +141,8 @@ internal sealed record ResolvedMeshPart(
     int SortOrder,
     USkeletalMesh? SkeletalMesh,
     UStaticMesh? StaticMesh,
-    Dictionary<int, UMaterialInterface> MaterialOverrides
+    Dictionary<int, UMaterialInterface> MaterialOverrides,
+    string? AttachSocketName = null
 );
 
 internal sealed record SocketBindingInfo(
@@ -1148,6 +1149,16 @@ public static class Program
             || joinedHints.Contains("1H_", StringComparison.OrdinalIgnoreCase)
             || joinedHints.Contains("Sword", StringComparison.OrdinalIgnoreCase)
             || joinedHints.Contains("Katana", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Blade", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Saber", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Claymore", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Rapier", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Scimitar", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Cutlass", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Machete", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Dagger", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Broadsword", StringComparison.OrdinalIgnoreCase)
+            || joinedHints.Contains("Longsword", StringComparison.OrdinalIgnoreCase)
             || joinedHints.Contains("Bat", StringComparison.OrdinalIgnoreCase))
         {
             isOneHandedSword = true;
@@ -1167,6 +1178,7 @@ public static class Program
         else if (isOneHandedSword)
         {
             candidatePaths.Add("FortniteGame/Plugins/GameFeatures/BRCosmetics/Content/Animation/Game/MainPlayer/Combat/Melee/OneHanded/BR_sword/BRSword_swing2");
+            candidatePaths.Add("FortniteGame/Content/Animation/Game/MainPlayer/Montages/FrontendPickAxe/Sword/FrontEnd_Sword_Swing_M");
             candidatePaths.Add("FortniteGame/Content/Animation/Game/MainPlayer/Montages/FrontendPickAxe/2hands/FrontEnd_PickAxe_Swing_M");
         }
 
@@ -1257,17 +1269,45 @@ public static class Program
         }
 
         // 2b. Pet Carriers (AthenaPetCarrierItemDefinition): also load DefaultPet -> PetPrefabClass
-        // so the actual 3D pet animal (Bonesy, Grogu, Dragon, Claptrap, etc.) is exported with its carrier!
+        // so the actual 3D pet animal (Bonesy, Grogu, Dragon, Claptrap, etc.) is exported attached to
+        // the carrier's pet socket (never merged at origin or colliding with carrier skeleton bones!).
         if (TryLoadReferencedObject<UObject>(obj, "DefaultPet", out var defaultPet) && defaultPet is not null)
         {
+            string? petAttachSocket = null;
+            foreach (var sockOwner in new[] { obj, defaultPet })
+            {
+                foreach (var sockProp in new[] { "PetAttachmentSocketName", "AttachSocketName", "SocketName" })
+                {
+                    if (sockOwner.TryGetValue(out FName sn, sockProp) && !string.IsNullOrWhiteSpace(sn.Text))
+                    {
+                        petAttachSocket = sn.Text;
+                        break;
+                    }
+                }
+                if (!string.IsNullOrWhiteSpace(petAttachSocket)) break;
+            }
+
+            var petRawParts = new List<ResolvedMeshPart>();
             var petOverrides = ExtractMaterialOverrides(defaultPet);
-            TryAddDirectMeshesFromObject(defaultPet, petOverrides, parts, seenMeshPaths);
+            TryAddDirectMeshesFromObject(defaultPet, petOverrides, petRawParts, seenMeshPaths);
             foreach (var bpProp in new[] { "PetPrefabClass", "ActorClass" })
             {
                 if (TryLoadReferencedObject<UObject>(defaultPet, bpProp, out var petBpClass) && petBpClass is not null)
                 {
-                    ExtractMeshesFromBlueprint(petBpClass, parts, seenMeshPaths);
+                    ExtractMeshesFromBlueprint(petBpClass, petRawParts, seenMeshPaths);
                 }
+            }
+
+            for (int pi = 0; pi < petRawParts.Count; pi++)
+            {
+                var p = petRawParts[pi];
+                // SortOrder 100+ guarantees the Carrier mesh & skeleton are ALWAYS exported first!
+                parts.Add(p with
+                {
+                    PartType = "pet",
+                    SortOrder = 100 + pi,
+                    AttachSocketName = petAttachSocket,
+                });
             }
         }
 
@@ -2122,6 +2162,10 @@ public static class Program
         var sceneBuilder = new SceneBuilder(cosmeticName);
         var armatureRoot = new NodeBuilder($"{cosmeticName}_Armature");
         var sharedBones = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
+        var carrierSockets = new Dictionary<string, SocketBindingInfo>(StringComparer.OrdinalIgnoreCase);
+        bool carrierHasBounds = false;
+        var carrierMin = new Vector3(float.PositiveInfinity);
+        var carrierMax = new Vector3(float.NegativeInfinity);
 
         int exportedPartCount = 0;
         var partErrors = new List<string>();
@@ -2130,8 +2174,97 @@ public static class Program
         {
             try
             {
+                bool isPetPart = string.Equals(part.PartType, "pet", StringComparison.OrdinalIgnoreCase);
+
+                if (isPetPart)
+                {
+                    var (attachParent, extraLoc, extraRot, extraScale) = ResolvePetCarrierAttachNode(
+                        part.AttachSocketName,
+                        sharedBones,
+                        carrierSockets,
+                        armatureRoot,
+                        carrierHasBounds,
+                        carrierMin,
+                        carrierMax
+                    );
+
+                    var petAttachNode = attachParent
+                        .CreateNode($"pet_attach_{exportedPartCount}")
+                        .WithLocalTranslation(extraLoc)
+                        .WithLocalRotation(extraRot)
+                        .WithLocalScale(extraScale);
+
+                    var petWorldMatrix = petAttachNode.WorldMatrix;
+
+                    if (part.SkeletalMesh is not null)
+                    {
+                        using var dto = new SkeletalMeshDto(part.SkeletalMesh, options);
+                        if (dto.LODs.Count == 0)
+                        {
+                            partErrors.Add($"{part.Name}: skeletal mesh has 0 LODs");
+                            continue;
+                        }
+
+                        var lod = dto.LODs[0];
+                        var petLocalBones = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
+                        var partJoints = MergeSkeletonBones(
+                            dto.Bones,
+                            petAttachNode,
+                            petLocalBones,
+                            bonePrefix: $"pet_{exportedPartCount}_"
+                        );
+
+                        var meshBuilder = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexJoints4>(part.Name);
+                        PopulateMeshSections(
+                            meshBuilder,
+                            lod,
+                            part.MaterialOverrides,
+                            variantState,
+                            options,
+                            session,
+                            materialFormat,
+                            materialCache,
+                            isSkinned: true
+                        );
+
+                        // Passing petWorldMatrix ensures IBM = Inverse(jointWorld) * petWorldMatrix,
+                        // keeping vertices in pet-local space while placing the pet at the carrier socket!
+                        sceneBuilder.AddSkinnedMesh(meshBuilder, petWorldMatrix, partJoints);
+                        exportedPartCount++;
+                    }
+                    else if (part.StaticMesh is not null)
+                    {
+                        using var dto = new StaticMeshDto(part.StaticMesh, options);
+                        if (dto.LODs.Count == 0)
+                        {
+                            partErrors.Add($"{part.Name}: static mesh has 0 LODs");
+                            continue;
+                        }
+
+                        var lod = dto.LODs[0];
+                        var meshBuilder = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexEmpty>(part.Name);
+                        PopulateMeshSections(
+                            meshBuilder,
+                            lod,
+                            part.MaterialOverrides,
+                            variantState,
+                            options,
+                            session,
+                            materialFormat,
+                            materialCache,
+                            isSkinned: false
+                        );
+
+                        sceneBuilder.AddRigidMesh(meshBuilder, petWorldMatrix);
+                        exportedPartCount++;
+                    }
+                    continue;
+                }
+
                 if (part.SkeletalMesh is not null)
                 {
+                    CollectSocketsFromSkeletalMesh(part.SkeletalMesh, carrierSockets);
+
                     using var dto = new SkeletalMeshDto(part.SkeletalMesh, options);
                     if (dto.LODs.Count == 0)
                     {
@@ -2140,6 +2273,7 @@ public static class Program
                     }
 
                     var lod = dto.LODs[0];
+                    AccumulateLodBounds(lod, ref carrierHasBounds, ref carrierMin, ref carrierMax);
                     var partJoints = MergeSkeletonBones(dto.Bones, armatureRoot, sharedBones, bonePrefix: null);
 
                     var meshBuilder = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexJoints4>(part.Name);
@@ -2168,6 +2302,7 @@ public static class Program
                     }
 
                     var lod = dto.LODs[0];
+                    AccumulateLodBounds(lod, ref carrierHasBounds, ref carrierMin, ref carrierMax);
                     var meshBuilder = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexEmpty>(part.Name);
                     PopulateMeshSections(
                         meshBuilder,
@@ -2201,6 +2336,146 @@ public static class Program
         var model = sceneBuilder.ToGltf2();
         model.SaveGLB(outputGlbPath);
         return null;
+    }
+
+    private static void CollectSocketsFromSkeletalMesh(
+        USkeletalMesh mesh,
+        Dictionary<string, SocketBindingInfo> targetMap)
+    {
+        void ReadSocketArray(FPackageIndex[]? sockets)
+        {
+            if (sockets is null) return;
+            foreach (var sockRef in sockets)
+            {
+                if (sockRef.IsNull) continue;
+                try
+                {
+                    if (!sockRef.TryLoad(out var sObj) || sObj is null) continue;
+                    if (!sObj.TryGetValue(out FName sockName, "SocketName") || string.IsNullOrWhiteSpace(sockName.Text))
+                        continue;
+                    if (!sObj.TryGetValue(out FName boneName, "BoneName") || string.IsNullOrWhiteSpace(boneName.Text))
+                        continue;
+
+                    Vector3 relLoc = Vector3.Zero;
+                    if (sObj.TryGetValue(out FVector lv, "RelativeLocation"))
+                        relLoc = (Vector3)Gltf.SwapYZ(lv * UnitScale);
+
+                    Quaternion relRot = Quaternion.Identity;
+                    if (sObj.TryGetValue(out FRotator rv, "RelativeRotation"))
+                        relRot = ToGltfQuaternion(RotatorToQuat(rv));
+
+                    Vector3 relScale = Vector3.One;
+                    if (sObj.TryGetValue(out FVector sv, "RelativeScale"))
+                        relScale = SanitizeScale((Vector3)Gltf.SwapYZ(sv));
+
+                    targetMap[sockName.Text] = new SocketBindingInfo(boneName.Text, relLoc, relRot, relScale);
+                }
+                catch { }
+            }
+        }
+
+        if (mesh.TryGetValue(out FPackageIndex[] meshSockets, "Sockets"))
+        {
+            ReadSocketArray(meshSockets);
+        }
+
+        if (mesh.Skeleton.TryLoad<USkeleton>(out var skel) && skel is not null)
+        {
+            ReadSocketArray(skel.Sockets);
+        }
+    }
+
+    private static void AccumulateLodBounds<TVertex>(
+        MeshLodDto<TVertex> lod,
+        ref bool hasBounds,
+        ref Vector3 minV,
+        ref Vector3 maxV) where TVertex : struct, IMeshVertex
+    {
+        var verts = lod.Vertices;
+        if (verts is null || verts.Length == 0) return;
+        for (int i = 0; i < verts.Length; i++)
+        {
+            var p = (Vector3)Gltf.SwapYZ(verts[i].Position * UnitScale);
+            if (!float.IsFinite(p.X) || !float.IsFinite(p.Y) || !float.IsFinite(p.Z)) continue;
+            minV = Vector3.Min(minV, p);
+            maxV = Vector3.Max(maxV, p);
+            hasBounds = true;
+        }
+    }
+
+    private static (NodeBuilder Parent, Vector3 ExtraLoc, Quaternion ExtraRot, Vector3 ExtraScale)
+        ResolvePetCarrierAttachNode(
+            string? explicitSocketName,
+            Dictionary<string, NodeBuilder> carrierBones,
+            Dictionary<string, SocketBindingInfo> carrierSockets,
+            NodeBuilder fallbackRoot,
+            bool carrierHasBounds,
+            Vector3 carrierMin,
+            Vector3 carrierMax)
+    {
+        // 1. Explicit socket/bone name declared on AthenaPetCarrierItemDefinition / DefaultPet
+        if (!string.IsNullOrWhiteSpace(explicitSocketName))
+        {
+            if (carrierSockets.TryGetValue(explicitSocketName, out var expSock)
+                && carrierBones.TryGetValue(expSock.BoneName, out var expBone))
+            {
+                return (expBone, expSock.RelativeTranslationGltf, expSock.RelativeRotationGltf, expSock.RelativeScaleGltf);
+            }
+            if (carrierBones.TryGetValue(explicitSocketName, out var expDirect))
+            {
+                return (expDirect, Vector3.Zero, Quaternion.Identity, Vector3.One);
+            }
+        }
+
+        // 2. Any socket on the carrier mesh/skeleton explicitly meant for the pet
+        foreach (var kv in carrierSockets)
+        {
+            if (kv.Key.Contains("pet", StringComparison.OrdinalIgnoreCase)
+                && carrierBones.TryGetValue(kv.Value.BoneName, out var sockBone))
+            {
+                return (sockBone, kv.Value.RelativeTranslationGltf, kv.Value.RelativeRotationGltf, kv.Value.RelativeScaleGltf);
+            }
+        }
+
+        // 3. Secondary semantic carrier sockets (attach / seat / hover / nest / basket / saddle)
+        string[] socketKeywords = ["attach", "seat", "hover", "nest", "basket", "saddle", "carrier", "pod"];
+        foreach (var kw in socketKeywords)
+        {
+            foreach (var kv in carrierSockets)
+            {
+                if (kv.Key.Contains(kw, StringComparison.OrdinalIgnoreCase)
+                    && carrierBones.TryGetValue(kv.Value.BoneName, out var sockBone))
+                {
+                    return (sockBone, kv.Value.RelativeTranslationGltf, kv.Value.RelativeRotationGltf, kv.Value.RelativeScaleGltf);
+                }
+            }
+        }
+
+        // 4. Semantic carrier bones (e.g. `hover` on Grogu's pram, `pet_attach`, `basket`, `seat`, `pack`)
+        string[] boneKeywords = ["pet_attach", "pet_socket", "pet_root", "pet", "hover", "seat", "basket", "nest", "saddle", "carrier", "pod", "pack"];
+        foreach (var kw in boneKeywords)
+        {
+            foreach (var kv in carrierBones)
+            {
+                if (kv.Key.Equals(kw, StringComparison.OrdinalIgnoreCase))
+                    return (kv.Value, Vector3.Zero, Quaternion.Identity, Vector3.One);
+            }
+            foreach (var kv in carrierBones)
+            {
+                if (kv.Key.Contains(kw, StringComparison.OrdinalIgnoreCase))
+                    return (kv.Value, Vector3.Zero, Quaternion.Identity, Vector3.One);
+            }
+        }
+
+        // 5. Geometric center fallback so the pet sits inside/atop the carrier instead of floating at origin
+        if (carrierHasBounds)
+        {
+            var center = (carrierMin + carrierMax) * 0.5f;
+            float seatY = carrierMin.Y + (carrierMax.Y - carrierMin.Y) * 0.42f;
+            return (fallbackRoot, new Vector3(center.X, seatY, center.Z), Quaternion.Identity, Vector3.One);
+        }
+
+        return (fallbackRoot, Vector3.Zero, Quaternion.Identity, Vector3.One);
     }
 
     private static NodeBuilder[] MergeSkeletonBones(

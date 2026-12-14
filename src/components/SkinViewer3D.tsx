@@ -37,6 +37,11 @@ import {
   type Loaded3DAsset,
 } from '../three/modelLoader';
 import {
+  analyzePickaxeGeometry,
+  PickaxeSwingVfxController,
+  type PickaxeGeometryInfo,
+} from '../three/pickaxeSwingVfx';
+import {
   inspectSkeleton,
   prepareSkinHierarchyForAnimation,
   type SkeletonInspection,
@@ -127,6 +132,8 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const skinTypeRef = useRef<string | undefined>(skin?.typeValue);
   skinTypeRef.current = skin?.typeValue;
   const swingTimerRef = useRef<number>(0);
+  const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
+  const pickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
   const sfxAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxTracksRef = useRef<{ id: string; tracks: ExportedAudioTrack[] } | null>(null);
   const sfxIdxRef = useRef<number>(0);
@@ -299,6 +306,8 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     const anchor = new THREE.Group();
     scene.add(anchor);
     modelAnchorRef.current = anchor;
+    const pickaxeVfx = new PickaxeSwingVfxController(scene);
+    pickaxeVfxRef.current = pickaxeVfx;
 
     const clock = new THREE.Clock();
     let elapsedTotal = 0;
@@ -317,30 +326,57 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       }
       if (modelAnchorRef.current) {
         if (swingTimerRef.current > 0) {
-          // Crisp standalone Fortnite Pickaxe diagonal slash animation (0.56s)
+          // Edge-aware Fortnite Pickaxe / Sword slash animation (0.56s)
           swingTimerRef.current = Math.max(0, swingTimerRef.current - delta);
           const p = 1 - swingTimerRef.current / 0.56;
+          const edgeAlongX = pickaxeGeomRef.current?.edgeAlongX ?? false;
           let pitch = 0;
           let roll = 0;
           let yaw = 0;
-          if (p < 0.24) {
-            const t = p / 0.24;
-            const e = 1 - Math.pow(1 - t, 2);
-            pitch = -0.58 * e;
-            roll = 0.35 * e;
-            yaw = -0.35 * e;
-          } else if (p < 0.55) {
-            const t = (p - 0.24) / 0.31;
-            const e = t * t * (3 - 2 * t);
-            pitch = -0.58 + 1.85 * e;
-            roll = 0.35 - 0.92 * e;
-            yaw = -0.35 + 0.85 * e;
+          if (edgeAlongX) {
+            // Blade cutting edge points along ±X (flat face faces ±Z):
+            // sweep cleanly edge-first across the X-Y diagonal slash plane!
+            if (p < 0.24) {
+              const t = p / 0.24;
+              const e = 1 - Math.pow(1 - t, 2);
+              roll = 0.62 * e;
+              yaw = -0.28 * e;
+              pitch = -0.18 * e;
+            } else if (p < 0.55) {
+              const t = (p - 0.24) / 0.31;
+              const e = t * t * (3 - 2 * t);
+              roll = 0.62 - 1.82 * e;
+              yaw = -0.28 + 0.68 * e;
+              pitch = -0.18 + 0.44 * e;
+            } else {
+              const t = (p - 0.55) / 0.45;
+              const e = 1 - Math.pow(1 - t, 3);
+              roll = -1.2 * (1 - e);
+              yaw = 0.4 * (1 - e);
+              pitch = 0.26 * (1 - e);
+            }
           } else {
-            const t = (p - 0.55) / 0.45;
-            const e = 1 - Math.pow(1 - t, 3);
-            pitch = 1.27 * (1 - e);
-            roll = -0.57 * (1 - e);
-            yaw = 0.5 * (1 - e);
+            // Blade cutting edge / pickaxe head points along ±Z:
+            // crisp forward-diagonal chop in the Y-Z plane (edge leads!)
+            if (p < 0.24) {
+              const t = p / 0.24;
+              const e = 1 - Math.pow(1 - t, 2);
+              pitch = -0.58 * e;
+              roll = 0.35 * e;
+              yaw = -0.35 * e;
+            } else if (p < 0.55) {
+              const t = (p - 0.24) / 0.31;
+              const e = t * t * (3 - 2 * t);
+              pitch = -0.58 + 1.85 * e;
+              roll = 0.35 - 0.92 * e;
+              yaw = -0.35 + 0.85 * e;
+            } else {
+              const t = (p - 0.55) / 0.45;
+              const e = 1 - Math.pow(1 - t, 3);
+              pitch = 1.27 * (1 - e);
+              roll = -0.57 * (1 - e);
+              yaw = 0.5 * (1 - e);
+            }
           }
           modelAnchorRef.current.rotation.set(pitch, yaw, roll);
           modelAnchorRef.current.position.y = 0;
@@ -360,6 +396,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
           }
         }
       }
+      pickaxeVfxRef.current?.update(delta);
       controls.update();
       renderer.render(scene, camera);
     };
@@ -378,6 +415,8 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     return () => {
       cancelAnimationFrame(rafId);
       resizeObs.disconnect();
+      pickaxeVfxRef.current?.dispose();
+      pickaxeVfxRef.current = null;
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       if (sfxAudioRef.current) {
@@ -571,6 +610,10 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       }
 
       anchor.add(activeObject);
+      pickaxeGeomRef.current =
+        skin?.typeValue === 'pickaxe'
+          ? analyzePickaxeGeometry(anchor, skin?.name)
+          : null;
       const info = inspectSkeleton(activeObject);
       setSkeletonInfo(info);
 
@@ -613,6 +656,12 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const handlePlayCosmeticSfx = async (preferredRoles: string[], triggerSwingArc: boolean) => {
     if (triggerSwingArc) {
       swingTimerRef.current = 0.56;
+      if (modelAnchorRef.current && pickaxeVfxRef.current) {
+        const geom =
+          pickaxeGeomRef.current ?? analyzePickaxeGeometry(modelAnchorRef.current, skin?.name);
+        pickaxeGeomRef.current = geom;
+        pickaxeVfxRef.current.trigger(modelAnchorRef.current, geom, 0.56);
+      }
     }
     if (!skin || !isTauriRuntime()) return;
     try {
@@ -804,7 +853,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       {/* Top Left Explicit 4-State Badge + 6-Tier Quality + PBR/Skeleton Telemetry (hidden when HUD is off) */}
       {!hudHidden && (
         <div className="absolute top-3 left-3 right-3 flex items-start justify-between gap-2 pointer-events-none z-10">
-          <div className="pointer-events-auto flex flex-col gap-1.5 max-w-[64%]">
+          <div className="pointer-events-auto flex flex-col gap-1.5 min-w-0 max-w-[54%]">
             <div className="flex items-center gap-1.5 flex-wrap">
               <SkinStatusBadge state={skinState} />
               <QualityTierBadge
@@ -873,33 +922,33 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
           </div>
 
           {/* Top-right Platform + Hide HUD + Fullscreen controls + Official 2D Thumbnail */}
-          <div className="pointer-events-auto flex flex-col items-end gap-2 shrink-0">
-            <div className="flex items-center gap-1.5 flex-wrap justify-end">
+          <div className="pointer-events-auto flex flex-col items-end gap-2 min-w-0 max-w-[46%]">
+            <div className="flex items-center gap-1.5 flex-wrap justify-end max-w-full">
               <button
                 onClick={togglePlatform}
-                className={`px-2.5 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors ${
+                className={`px-2 py-1.5 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer transition-colors whitespace-nowrap ${
                   showPlatform
                     ? 'bg-slate-950/85 hover:bg-slate-800 border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white'
                     : 'bg-violet-500/25 hover:bg-violet-500/35 border-violet-400/60 text-violet-100'
                 }`}
                 title={showPlatform ? 'Quitar plataforma del visor 3D' : 'Mostrar plataforma del visor 3D'}
               >
-                <Disc className={`w-3.5 h-3.5 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
+                <Disc className={`w-3.5 h-3.5 shrink-0 ${showPlatform ? 'text-cyan-400' : 'text-violet-300'}`} />
                 <span className="hidden sm:inline">
                   {showPlatform ? 'Sin plataforma' : 'Mostrar plataforma'}
                 </span>
               </button>
               <button
                 onClick={hideHud}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+                className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                 title={`Ocultar todo el HUD y dejar solo el modelo 3D (pulsa ${exitHotkeyLabel} para volver)`}
               >
-                <EyeOff className="w-3.5 h-3.5 text-cyan-400" />
+                <EyeOff className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                 <span className="hidden sm:inline">Ocultar HUD</span>
               </button>
               <button
                 onClick={toggleFullscreen}
-                className="px-2.5 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer"
+                className="px-2 py-1.5 rounded-xl bg-slate-950/85 hover:bg-slate-800 border border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 shadow-lg cursor-pointer whitespace-nowrap"
                 title={
                   isFullscreen
                     ? `Salir de pantalla completa (${exitHotkeyLabel})`
@@ -908,12 +957,12 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
               >
                 {isFullscreen ? (
                   <>
-                    <Minimize2 className="w-3.5 h-3.5 text-cyan-400" />
+                    <Minimize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                     <span>Salir</span>
                   </>
                 ) : (
                   <>
-                    <Maximize2 className="w-3.5 h-3.5 text-cyan-400" />
+                    <Maximize2 className="w-3.5 h-3.5 shrink-0 text-cyan-400" />
                     <span className="hidden sm:inline">Pantalla completa</span>
                   </>
                 )}
@@ -1104,7 +1153,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       {/* Bottom Controls Bar (visible when a 3D model is active and HUD is visible) */}
       {!hudHidden && skinState !== 'unavailable' && (
         <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 flex-wrap z-10">
-          <div className="flex items-center gap-1.5 bg-slate-950/85 border border-slate-800 rounded-xl p-1.5 backdrop-blur-md">
+          <div className="flex items-center gap-1.5 flex-wrap max-w-full bg-slate-950/85 border border-slate-800 rounded-xl p-1.5 backdrop-blur-md">
             <button
               onClick={handleResetCamera}
               className="px-2.5 py-1 rounded-lg text-xs text-slate-300 hover:text-white hover:bg-slate-800 flex items-center gap-1 cursor-pointer"
