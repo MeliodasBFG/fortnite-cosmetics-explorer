@@ -322,7 +322,50 @@ export function mountEmotePropsOnSkin(
       }
     });
 
-    const targetBone = findBoneByName(skinRoot, prop.socketName);
+    // Ensure `attach_emote_01..03` exists as a real animated bone under `root` on `skinRoot`
+    // (most Fortnite character meshes omit `attach_emote_*`, which previously caused retargeting
+    // to drop `attach_emote_01`'s animated Y=+1.0m offset and desync hoverboards/thermos/props!).
+    let targetBone: THREE.Object3D | null = null;
+    const sockLower = prop.socketName.trim().toLowerCase();
+    if (sockLower.startsWith('attach_emote')) {
+      let existingAttach: THREE.Object3D | null = null;
+      skinRoot.traverse((obj) => {
+        if (!existingAttach && obj.name.trim().toLowerCase() === sockLower) {
+          existingAttach = obj;
+        }
+      });
+      if (existingAttach) {
+        targetBone = existingAttach;
+      } else {
+        const rootBone = findBoneByName(skinRoot, 'root');
+        if (rootBone) {
+          const synthAttach = new THREE.Bone();
+          synthAttach.name = prop.socketName;
+          // Copy rest transform from emoteRoot's matching attach_emote bone if present
+          let srcAttach: THREE.Object3D | null = null;
+          emoteRoot.traverse((obj) => {
+            if (!srcAttach && obj.name.trim().toLowerCase() === sockLower) {
+              srcAttach = obj;
+            }
+          });
+          if (srcAttach) {
+            const sa = srcAttach as THREE.Object3D;
+            synthAttach.position.copy(sa.position);
+            synthAttach.quaternion.copy(sa.quaternion);
+            synthAttach.scale.copy(sa.scale);
+          }
+          rootBone.add(synthAttach);
+          targetBone = synthAttach;
+          mountedRemovers.push(() => {
+            rootBone.remove(synthAttach);
+          });
+        }
+      }
+    }
+    if (!targetBone) {
+      targetBone = findBoneByName(skinRoot, prop.socketName);
+    }
+
     if (mountNode && targetBone) {
       const m = mountNode as THREE.Object3D;
       m.traverse((child) => {

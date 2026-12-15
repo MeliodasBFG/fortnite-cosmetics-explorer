@@ -74,9 +74,9 @@ pub fn effective_cache_asset_key(asset_path: &str, type_value: &str, variant_tag
     let is_pet_v2 = matches!(type_value, "pet" | "petcarrier")
         || asset_path.to_ascii_lowercase().contains("petcarrier");
     let base_key = if is_fx_v2 {
-        format!("{}#fxv3", asset_path)
+        format!("{}#fxv4", asset_path)
     } else if is_pet_v2 {
-        format!("{}#petv2", asset_path)
+        format!("{}#petv3", asset_path)
     } else {
         asset_path.to_string()
     };

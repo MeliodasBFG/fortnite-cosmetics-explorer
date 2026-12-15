@@ -128,6 +128,7 @@ export const SkinsPage: React.FC<SkinsPageProps> = ({
       setLoadingVariants(false);
       return;
     }
+    setResolvedVariants([]);
     setLoadingVariants(true);
     tauriApi
       .getCosmeticVariants(selectedSkin.id)

@@ -2783,6 +2783,72 @@ impl Database {
     /// render an unrelated placeholder character or outdated prop-less dance.
     pub fn purge_legacy_stock_demo_assets(&self) -> Result<usize, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        // Clean any non-cosmetic UE helper FilterSet entries (e.g. PixieParts_FilterSet, BlockStack_FilterSet)
+        let _ = conn.execute(
+            "DELETE FROM cosmetics
+             WHERE LOWER(id) LIKE '%_filterset'
+                OR LOWER(COALESCE(game_asset_path, '')) LIKE '%/filterconfigs/%'",
+            [],
+        );
+
+        // One-time export-epoch cache refresh (v5: deterministic _OnDemand VFS precedence,
+        // ToonFE Hide Element + 2D/3D face baking, synced emote prop timelines + scale + VFX,
+        // Blueprint SuperStruct inheritance for Pets/Toys) — also remove stale disk GLBs so
+        // Tier-1 disk lookup never resurrects pre-v5 blank-face or prop-desynced GLBs!
+        const TARGET_EXPORT_EPOCH: &str = "v5";
+        let current_epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM pipeline_state WHERE key = 'model_export_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if current_epoch.as_deref() != Some(TARGET_EXPORT_EPOCH) {
+            let mut stale_paths: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare("SELECT gltf_path FROM model_cache") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_paths.push(p);
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT file_path FROM local_assets WHERE resource_source = 'game_extracted'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_paths.push(p);
+                    }
+                }
+            }
+            for p in stale_paths {
+                let path = std::path::Path::new(&p);
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            if let Some(db_file) = conn.path().filter(|p| !p.is_empty()) {
+                if let Some(app_dir) = std::path::Path::new(db_file).parent() {
+                    let cache_models = app_dir.join("cache").join("models");
+                    if cache_models.is_dir() {
+                        let _ = std::fs::remove_dir_all(&cache_models);
+                    }
+                }
+            }
+            let _ = conn.execute("DELETE FROM model_cache", []);
+            let _ = conn.execute(
+                "DELETE FROM local_assets WHERE resource_source = 'game_extracted'",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO pipeline_state (key, value, updated_at)
+                 VALUES ('model_export_epoch', ?1, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                [TARGET_EXPORT_EPOCH],
+            );
+        }
+
         let removed = conn
             .execute(
                 "DELETE FROM local_assets
@@ -2808,7 +2874,7 @@ impl Database {
                     OR (asset_kind = 'emote_animation'
                         AND resource_source = 'game_extracted'
                         AND file_path NOT IN (
-                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv3%'
+                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv4%'
                         ))",
                 [],
             )

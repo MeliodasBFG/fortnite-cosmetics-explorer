@@ -75,6 +75,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
       setLoadingVariants(false);
       return;
     }
+    setResolvedVariants([]);
     setLoadingVariants(true);
     tauriApi
       .getCosmeticVariants(item.id)

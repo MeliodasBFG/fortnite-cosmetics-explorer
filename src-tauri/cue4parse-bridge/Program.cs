@@ -36,6 +36,8 @@ using SharpGLTF.Geometry.VertexTypes;
 using SharpGLTF.Materials;
 using SharpGLTF.Scenes;
 using SharpGLTF.Schema2;
+using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.PixelFormats;
 
 namespace Cue4ParseBridge;
 
@@ -342,6 +344,43 @@ public static class Program
         }
 
         provider.SubmitKeys(keys);
+
+        // Deterministic VFS precedence using explicit high readOrder values:
+        // FileProviderDictionary.TryGetValue iterates _indicesBag ordered by readOrder DESCENDING,
+        // so calling AddFiles with default readOrder=0 was overridden by pakchunk100iad-WindowsClient.utoc!
+        // Always give *_OnDemand.utoc (real optional/HD assets) higher readOrder than local IAD stubs,
+        // and give *_P patch containers the highest readOrder.
+        long onDemandOrder = 1_000_000_000L;
+        foreach (var vfs in provider.MountedVfs.OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            if (vfs.Name.EndsWith("_OnDemand.utoc", StringComparison.OrdinalIgnoreCase)
+                && !vfs.Name.Contains("_P", StringComparison.OrdinalIgnoreCase)
+                && vfs.Files.Count > 0)
+            {
+                provider.Files.AddFiles(vfs.Files, ++onDemandOrder);
+            }
+        }
+        long patchOrder = 2_000_000_000L;
+        foreach (var vfs in provider.MountedVfs.OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            if ((vfs.Name.EndsWith("_P.utoc", StringComparison.OrdinalIgnoreCase)
+                 || vfs.Name.EndsWith("_P.pak", StringComparison.OrdinalIgnoreCase))
+                && vfs.Files.Count > 0)
+            {
+                provider.Files.AddFiles(vfs.Files, ++patchOrder);
+            }
+        }
+        long patchOnDemandOrder = 3_000_000_000L;
+        foreach (var vfs in provider.MountedVfs.OrderBy(v => v.Name, StringComparer.OrdinalIgnoreCase))
+        {
+            if (vfs.Name.EndsWith("_OnDemand.utoc", StringComparison.OrdinalIgnoreCase)
+                && vfs.Name.Contains("_P", StringComparison.OrdinalIgnoreCase)
+                && vfs.Files.Count > 0)
+            {
+                provider.Files.AddFiles(vfs.Files, ++patchOnDemandOrder);
+            }
+        }
+
         return provider;
     }
 
@@ -700,7 +739,10 @@ public static class Program
     private static bool IsExcludedHelperAsset(string id, string normalizedPath, string typeValue)
     {
         var lowerId = id.ToLowerInvariant();
-        if (lowerId.Contains("_random") || lowerId.EndsWith("random")
+        var lowerNormPath = normalizedPath.ToLowerInvariant();
+        if (lowerNormPath.Contains("/filterconfigs/")
+            || lowerId.EndsWith("_filterset")
+            || lowerId.Contains("_random") || lowerId.EndsWith("random")
             || lowerId.Contains("_forswitchlod")
             || lowerId.Contains("cid_npc_")
             || lowerId.Contains("_npc")
@@ -829,13 +871,42 @@ public static class Program
         if (rootObj.ExportType.Contains("DanceItemDefinition", StringComparison.OrdinalIgnoreCase)
             || rootObj.ExportType.Contains("ToyItemDefinition", StringComparison.OrdinalIgnoreCase))
         {
+            // For Toys (AthenaToyItemDefinition), also extract the thrown 3D object (Basketball, Golfball,
+            // BeachBall, Frisbee, WaterBalloon, Bottle, etc.) from ToyActorClass so the throw animation
+            // renders the genuine 3D toy prop in the character's hand!
+            List<ResolvedMeshPart>? extraToyProps = null;
+            if (rootObj.ExportType.Contains("ToyItemDefinition", StringComparison.OrdinalIgnoreCase))
+            {
+                var toyParts = new List<ResolvedMeshPart>();
+                var toySeen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var toySelfOverrides = ExtractMaterialOverrides(rootObj);
+                foreach (var bpProp in new[] { "ToyActorClass", "ActorClass" })
+                {
+                    if (TryLoadReferencedObject<UObject>(rootObj, bpProp, out var toyBp) && toyBp is not null)
+                    {
+                        ExtractMeshesFromBlueprint(toyBp, toyParts, toySeen);
+                        if (toyParts.Count > 0) break;
+                    }
+                }
+                if (toyParts.Count > 0 && toySelfOverrides.Count > 0)
+                {
+                    for (int ti = 0; ti < toyParts.Count; ti++)
+                    {
+                        var merged = new Dictionary<int, UMaterialInterface>(toyParts[ti].MaterialOverrides);
+                        foreach (var kv in toySelfOverrides) merged[kv.Key] = kv.Value;
+                        toyParts[ti] = toyParts[ti] with { MaterialOverrides = merged };
+                    }
+                }
+                if (toyParts.Count > 0) extraToyProps = toyParts;
+            }
+
             var candidates = ResolveEmoteAnimations(rootObj);
             if (candidates.Count > 0)
             {
                 string? lastErr = null;
                 foreach (var animAsset in candidates)
                 {
-                    var animErr = ExportEmoteAnimationWithPropsAndVfx(animAsset, safeName, outGlbPath);
+                    var animErr = ExportEmoteAnimationWithPropsAndVfx(animAsset, safeName, outGlbPath, extraToyProps);
                     if (animErr is null)
                     {
                         WriteJson(new { ok = true, gltfPath = outGlbPath, exportedFiles = new[] { outGlbPath } });
@@ -1849,47 +1920,45 @@ public static class Program
     }
 
     /// <summary>
-    /// Inspects a BlueprintGeneratedClass package (such as ToyActorClass, ActorProp, or Glider BP)
-    /// to extract SkeletalMesh / StaticMesh components declared on its CDO or SCS nodes.
+    /// Inspects a BlueprintGeneratedClass package (such as ToyActorClass, PetPrefabClass, ActorProp, or Glider BP)
+    /// and walks its SuperStruct inheritance chain to extract SkeletalMesh / StaticMesh components
+    /// (including UE5 SkeletalMeshAsset, SimpleConstructionScript, and InheritableComponentHandler overrides).
     /// </summary>
     private static void ExtractMeshesFromBlueprint(
         UObject bpClassOrObj,
         List<ResolvedMeshPart> parts,
         HashSet<string> seenMeshPaths)
     {
-        var pkg = bpClassOrObj.Owner;
-        if (pkg is null) return;
+        var visitedPkgs = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var meshPropNames = new[] { "SkeletalMesh", "SkeletalMeshAsset", "SkinnedAsset", "StaticMesh", "Mesh" };
+        var compPropNames = new[] { "PetMesh", "MeshComponent", "SkeletalMeshComponent", "StaticMeshComponent", "BallMesh", "ToyMesh" };
+        var childMaterialOverrides = new Dictionary<int, UMaterialInterface>();
 
-        foreach (var exp in pkg.GetExports())
+        void ExtractFromComponent(UObject comp, Dictionary<int, UMaterialInterface> inheritedOverrides)
         {
-            var t = exp.ExportType;
-            if (!t.Contains("MeshComponent", StringComparison.OrdinalIgnoreCase)
-                && !t.Contains("Default__", StringComparison.OrdinalIgnoreCase)
-                && !exp.Name.StartsWith("Default__", StringComparison.OrdinalIgnoreCase))
-            {
-                continue;
-            }
-
-            var compOverrides = new Dictionary<int, UMaterialInterface>();
-            if (exp.TryGetValue(out FPackageIndex[] ovMats, "OverrideMaterials") && ovMats is not null)
+            var compOverrides = new Dictionary<int, UMaterialInterface>(inheritedOverrides);
+            if (comp.TryGetValue(out FPackageIndex[] ovMats, "OverrideMaterials") && ovMats is not null)
             {
                 for (int i = 0; i < ovMats.Length; i++)
                 {
                     if (!ovMats[i].IsNull && ovMats[i].TryLoad<UMaterialInterface>(out var m) && m is not null)
-                        compOverrides[i] = m;
+                    {
+                        if (!compOverrides.ContainsKey(i)) compOverrides[i] = m;
+                        if (!childMaterialOverrides.ContainsKey(i)) childMaterialOverrides[i] = m;
+                    }
                 }
             }
 
-            foreach (var prop in new[] { "SkeletalMesh", "SkinnedAsset", "StaticMesh", "Mesh" })
+            foreach (var prop in meshPropNames)
             {
-                if (TryLoadReferencedObject<USkeletalMesh>(exp, prop, out var skel)
+                if (TryLoadReferencedObject<USkeletalMesh>(comp, prop, out var skel)
                     && skel is not null
                     && !IsPlaceholderEmptyMesh(skel.Name)
                     && seenMeshPaths.Add(skel.GetPathName()))
                 {
                     parts.Add(new ResolvedMeshPart(skel.Name, "prop", parts.Count, skel, null, new(compOverrides)));
                 }
-                else if (TryLoadReferencedObject<UStaticMesh>(exp, prop, out var stat)
+                else if (TryLoadReferencedObject<UStaticMesh>(comp, prop, out var stat)
                     && stat is not null
                     && !IsPlaceholderEmptyMesh(stat.Name)
                     && seenMeshPaths.Add(stat.GetPathName()))
@@ -1897,40 +1966,96 @@ public static class Program
                     parts.Add(new ResolvedMeshPart(stat.Name, "prop", parts.Count, null, stat, new(compOverrides)));
                 }
             }
+        }
 
-            // Blueprint CDOs (e.g. Default__B_PetInst_Bonesy_C) sometimes reference a child component like PetMesh
-            foreach (var compProp in new[] { "PetMesh", "MeshComponent", "SkeletalMeshComponent" })
+        UObject? current = bpClassOrObj;
+        for (int depth = 0; depth < 6 && current is not null; depth++)
+        {
+            var pkg = current.Owner;
+            if (pkg is null || !visitedPkgs.Add(pkg.Name)) break;
+
+            int beforeCount = parts.Count;
+            UStruct? nextSuper = null;
+
+            foreach (var exp in pkg.GetExports())
             {
-                if (TryLoadReferencedObject<UObject>(exp, compProp, out var subComp) && subComp is not null)
+                if (exp is UStruct st && st.SuperStruct is not null && !st.SuperStruct.IsNull)
                 {
-                    var subOverrides = new Dictionary<int, UMaterialInterface>();
-                    if (subComp.TryGetValue(out FPackageIndex[] subOvMats, "OverrideMaterials") && subOvMats is not null)
+                    try
                     {
-                        for (int i = 0; i < subOvMats.Length; i++)
+                        if (st.SuperStruct.TryLoad<UStruct>(out var loadedSuper) && loadedSuper is not null)
+                            nextSuper ??= loadedSuper;
+                    }
+                    catch { }
+                }
+
+                var t = exp.ExportType;
+                bool isCandidate = t.Contains("MeshComponent", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("Default__", StringComparison.OrdinalIgnoreCase)
+                    || exp.Name.StartsWith("Default__", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("SCS_Node", StringComparison.OrdinalIgnoreCase)
+                    || t.Contains("InheritableComponentHandler", StringComparison.OrdinalIgnoreCase);
+
+                if (!isCandidate) continue;
+
+                // InheritableComponentHandler stores child-class component overrides in Records[*].ComponentTemplate
+                if (t.Contains("InheritableComponentHandler", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (exp.TryGetValue(out FStructFallback[] records, "Records") && records is not null)
+                    {
+                        foreach (var rec in records)
                         {
-                            if (!subOvMats[i].IsNull && subOvMats[i].TryLoad<UMaterialInterface>(out var m) && m is not null)
-                                subOverrides[i] = m;
+                            if (rec.TryGetValue(out FPackageIndex tplRef, "ComponentTemplate")
+                                && !tplRef.IsNull
+                                && tplRef.TryLoad(out var tplObj)
+                                && tplObj is not null)
+                            {
+                                ExtractFromComponent(tplObj, childMaterialOverrides);
+                            }
                         }
                     }
-                    foreach (var prop in new[] { "SkeletalMesh", "SkinnedAsset", "StaticMesh", "Mesh" })
+                    continue;
+                }
+
+                // SCS_Node -> ComponentTemplate
+                if (t.Contains("SCS_Node", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (TryLoadReferencedObject<UObject>(exp, "ComponentTemplate", out var scsTpl) && scsTpl is not null)
                     {
-                        if (TryLoadReferencedObject<USkeletalMesh>(subComp, prop, out var skel)
-                            && skel is not null
-                            && !IsPlaceholderEmptyMesh(skel.Name)
-                            && seenMeshPaths.Add(skel.GetPathName()))
-                        {
-                            parts.Add(new ResolvedMeshPart(skel.Name, "prop", parts.Count, skel, null, new(subOverrides)));
-                        }
-                        else if (TryLoadReferencedObject<UStaticMesh>(subComp, prop, out var stat)
-                            && stat is not null
-                            && !IsPlaceholderEmptyMesh(stat.Name)
-                            && seenMeshPaths.Add(stat.GetPathName()))
-                        {
-                            parts.Add(new ResolvedMeshPart(stat.Name, "prop", parts.Count, null, stat, new(subOverrides)));
-                        }
+                        ExtractFromComponent(scsTpl, childMaterialOverrides);
+                    }
+                    continue;
+                }
+
+                ExtractFromComponent(exp, childMaterialOverrides);
+
+                // Blueprint CDOs (e.g. Default__B_Pet_Chameleon_C) often reference child components like PetMesh
+                foreach (var compProp in compPropNames)
+                {
+                    if (TryLoadReferencedObject<UObject>(exp, compProp, out var subComp) && subComp is not null)
+                    {
+                        ExtractFromComponent(subComp, childMaterialOverrides);
                     }
                 }
             }
+
+            // Stop walking up parent classes once we've found meshes on the most derived Blueprint!
+            if (parts.Count > beforeCount) break;
+
+            // If we didn't find a UStruct directly, also check current.Class?.SuperStruct
+            if (nextSuper is null && current.Class is not null)
+            {
+                try
+                {
+                    if (current.Class.TryLoad<UStruct>(out var clsSt) && clsSt?.SuperStruct is not null && !clsSt.SuperStruct.IsNull)
+                    {
+                        clsSt.SuperStruct.TryLoad<UStruct>(out nextSuper);
+                    }
+                }
+                catch { }
+            }
+
+            current = nextSuper;
         }
     }
 
@@ -2608,6 +2733,14 @@ public static class Program
                 var resolvedPbr = session.ResolveMaterial(mat, options.MaterialDepth);
                 materialFormat.Apply(resolvedPbr, builder);
 
+                // Cel-shaded Fortnite UE5 materials define BOTH `Color_Lit_Map` (*_CL) and `Color_Shaded_Map` (*_CS).
+                // CUE4Parse assigns both equal priority (80), causing the darker shadow map (*_CS) to overwrite *_CL!
+                // Always prefer `Color_Lit_Map` when present so cel-shaded cosmetics display true bright colors.
+                if (mat is UMaterialInstanceConstant celMic)
+                {
+                    TryApplyCelShadedLitMap(celMic, builder, options);
+                }
+
                 // Prevent UE5 Char2026 textureless translucent Eyeshell / Cornea domes, Eyelashes,
                 // Transparent overlays, and FlyawayHair cards from exporting as solid opaque pure white,
                 // and recover missing BaseColor/Emissive textures & colors from MaterialInstanceConstant parameters!
@@ -2845,6 +2978,542 @@ public static class Program
         return foundBaseTexture || foundBaseColor;
     }
 
+    private static void CollectMaterialInstanceChainParams(
+        UMaterialInterface? startMat,
+        Dictionary<string, UTexture> texParams,
+        Dictionary<string, FLinearColor> vecParams,
+        Dictionary<string, float> scalarParams)
+    {
+        var chain = new List<UMaterialInstanceConstant>();
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        UMaterialInterface? cur = startMat;
+        for (int depth = 0; depth < 6 && cur is not null; depth++)
+        {
+            if (!visited.Add(cur.GetPathName())) break;
+            if (cur is UMaterialInstanceConstant mic)
+            {
+                chain.Add(mic);
+                if (mic.Parent is not null && !mic.Parent.IsNull && mic.Parent.TryLoad<UMaterialInterface>(out var parentMat))
+                    cur = parentMat;
+                else
+                    break;
+            }
+            else break;
+        }
+        chain.Reverse(); // Parent first, child overrides last
+
+        foreach (var mic in chain)
+        {
+            if (mic.TextureParameterValues is not null)
+            {
+                foreach (var tp in mic.TextureParameterValues)
+                {
+                    var key = tp.ParameterInfo?.Name.Text ?? tp.Name ?? "";
+                    if (string.IsNullOrWhiteSpace(key) || tp.ParameterValue is null) continue;
+                    try
+                    {
+                        var loaded = tp.ParameterValue.Load();
+                        if (loaded is UTexture tex)
+                            texParams[key] = tex;
+                    }
+                    catch { }
+                }
+            }
+            if (mic.VectorParameterValues is not null)
+            {
+                foreach (var vp in mic.VectorParameterValues)
+                {
+                    var key = vp.ParameterInfo?.Name.Text ?? vp.Name ?? "";
+                    if (!string.IsNullOrWhiteSpace(key) && vp.ParameterValue.HasValue)
+                        vecParams[key] = vp.ParameterValue.Value;
+                }
+            }
+            if (mic.ScalarParameterValues is not null)
+            {
+                foreach (var sp in mic.ScalarParameterValues)
+                {
+                    var key = sp.ParameterInfo?.Name.Text ?? sp.Name ?? "";
+                    if (!string.IsNullOrWhiteSpace(key))
+                        scalarParams[key] = sp.ParameterValue;
+                }
+            }
+        }
+    }
+
+    private static void TryApplyCelShadedLitMap(
+        UMaterialInstanceConstant mat,
+        MaterialBuilder builder,
+        ExportOptions options)
+    {
+        try
+        {
+            var texParams = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+            var vecParams = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+            var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            CollectMaterialInstanceChainParams(mat, texParams, vecParams, scalarParams);
+
+            UTexture? litTex = null;
+            foreach (var key in new[] { "Color_Lit_Map", "ColorLitMap", "Lit_Map", "Cel_Color_Lit" })
+            {
+                if (texParams.TryGetValue(key, out var found))
+                {
+                    litTex = found;
+                    break;
+                }
+            }
+            if (litTex is null) return;
+
+            var png = MaterialTextureConverter.Encode(new FMaterialTexture(litTex), options);
+            if (png is { Length: > 0 })
+            {
+                ImageBuilder img = png;
+                img.Name = litTex.Name;
+                builder.WithChannelImage(KnownChannel.BaseColor, img);
+            }
+        }
+        catch { }
+    }
+
+    private static int DetectFlipbookGridSize(Image<Rgba32> img, int defaultSize)
+    {
+        int w = img.Width;
+        int h = img.Height;
+        if (w < 64 || h < 64) return defaultSize;
+
+        // Test 4x4, 3x3, 2x2 — prefer the largest grid whose dividing gutters are practically empty!
+        int bestN = defaultSize;
+        double bestAvg = double.MaxValue;
+        foreach (int n in new[] { 4, 3, 2 })
+        {
+            double alphaSum = 0;
+            int samples = 0;
+            for (int k = 1; k < n; k++)
+            {
+                int gx = Math.Clamp((int)(w * (k / (double)n)), 0, w - 1);
+                int gy = Math.Clamp((int)(h * (k / (double)n)), 0, h - 1);
+                for (int s = 0; s < h; s += 4)
+                {
+                    alphaSum += img[gx, s].A;
+                    samples++;
+                }
+                for (int s = 0; s < w; s += 4)
+                {
+                    alphaSum += img[s, gy].A;
+                    samples++;
+                }
+            }
+            double avg = samples > 0 ? alphaSum / samples : 255.0;
+            if (avg < 2.0) return n; // Clean empty gutter!
+            if (avg < bestAvg)
+            {
+                bestAvg = avg;
+                bestN = n;
+            }
+        }
+        return bestN;
+    }
+
+    private static Rgba32 SampleBilinear(Image<Rgba32> img, float u, float v)
+    {
+        if (u < 0f || u > 1f || v < 0f || v > 1f) return default;
+        float fx = u * (img.Width - 1);
+        float fy = v * (img.Height - 1);
+        int x0 = Math.Clamp((int)MathF.Floor(fx), 0, img.Width - 1);
+        int y0 = Math.Clamp((int)MathF.Floor(fy), 0, img.Height - 1);
+        int x1 = Math.Min(x0 + 1, img.Width - 1);
+        int y1 = Math.Min(y0 + 1, img.Height - 1);
+        float tx = fx - x0;
+        float ty = fy - y0;
+
+        var c00 = img[x0, y0];
+        var c10 = img[x1, y0];
+        var c01 = img[x0, y1];
+        var c11 = img[x1, y1];
+
+        float w00 = (1f - tx) * (1f - ty);
+        float w10 = tx * (1f - ty);
+        float w01 = (1f - tx) * ty;
+        float w11 = tx * ty;
+
+        return new Rgba32(
+            (byte)Math.Clamp(c00.R * w00 + c10.R * w10 + c01.R * w01 + c11.R * w11, 0, 255),
+            (byte)Math.Clamp(c00.G * w00 + c10.G * w10 + c01.G * w01 + c11.G * w11, 0, 255),
+            (byte)Math.Clamp(c00.B * w00 + c10.B * w10 + c01.B * w01 + c11.B * w11, 0, 255),
+            (byte)Math.Clamp(c00.A * w00 + c10.A * w10 + c01.A * w01 + c11.A * w11, 0, 255)
+        );
+    }
+
+    private static Rgba32 AlphaBlend(Rgba32 dst, Rgba32 src)
+    {
+        if (src.A == 0) return dst;
+        if (src.A == 255) return src;
+        float sa = src.A / 255f;
+        float da = 1f - sa;
+        return new Rgba32(
+            (byte)Math.Clamp(src.R * sa + dst.R * da, 0, 255),
+            (byte)Math.Clamp(src.G * sa + dst.G * da, 0, 255),
+            (byte)Math.Clamp(src.B * sa + dst.B * da, 0, 255),
+            (byte)Math.Clamp(src.A + dst.A * da, 0, 255)
+        );
+    }
+
+    /// <summary>
+    /// Bakes Fortnite UE5 2D Flipbook Face layers (Eyes + Pupil chroma-key + Brows + Mouth on UV1)
+    /// directly onto the head's Color_Lit_Map (UV0) by rasterizing every triangle's UV0 -> UV1 mapping.
+    /// Fixes blank faces on cel-shaded cartoon/anime skins (Alastor, Charlie Morningstar, Vaggie, etc.).
+    /// </summary>
+    private static void TryBakeFlipbookFaceOntoMaterial<TVertex>(
+        UMaterialInterface? rawMat,
+        MaterialBuilder matBuilder,
+        MeshLodDto<TVertex> lod,
+        MeshSectionDto section,
+        ExportOptions options) where TVertex : struct, IMeshVertex
+    {
+        if (rawMat is not UMaterialInstanceConstant || lod.ExtraUvs.Length == 0) return;
+
+        try
+        {
+            var texParams = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+            var vecParams = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+            var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            CollectMaterialInstanceChainParams(rawMat, texParams, vecParams, scalarParams);
+
+            texParams.TryGetValue("FB_EyeFlipbookTexture", out var eyeTex);
+            texParams.TryGetValue("FB_BrowTexture", out var browTex);
+            texParams.TryGetValue("FB_MouthFlipbookTexture", out var mouthTex);
+            texParams.TryGetValue("PupilMap", out var pupilTex);
+
+            // Load base head color image (prefer Color_Lit_Map, fallback to existing BaseColor image)
+            bool hasEyeballColor = vecParams.TryGetValue("Eyeball_Color", out var eyeballLin);
+            bool hasPupilColor = vecParams.TryGetValue("Pupil_Color", out var pupilLin);
+            if (eyeTex is null && mouthTex is null && browTex is null && !hasEyeballColor) return;
+
+            byte[]? basePng = null;
+            if (texParams.TryGetValue("Color_Lit_Map", out var litTex))
+                basePng = MaterialTextureConverter.Encode(new FMaterialTexture(litTex), options);
+            else if (texParams.TryGetValue("Color_Shaded_Map", out var shadedTex))
+                basePng = MaterialTextureConverter.Encode(new FMaterialTexture(shadedTex), options);
+            else
+                basePng = matBuilder.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage?.Content.Content.ToArray();
+
+            if (basePng is null || basePng.Length == 0) return;
+
+            static Image<Rgba32>? DecodeTex(UTexture? t, ExportOptions opts)
+            {
+                if (t is null) return null;
+                var bytes = MaterialTextureConverter.Encode(new FMaterialTexture(t), opts);
+                if (bytes is null || bytes.Length == 0) return null;
+                return SixLabors.ImageSharp.Image.Load<Rgba32>(bytes);
+            }
+
+            static byte LinToSrgbByte(float c)
+            {
+                c = Math.Clamp(c, 0f, 1f);
+                float s = c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+                return (byte)Math.Clamp(MathF.Round(s * 255f), 0, 255);
+            }
+
+            using var baseImg = SixLabors.ImageSharp.Image.Load<Rgba32>(basePng);
+            using var eyeImg = DecodeTex(eyeTex, options);
+            using var browImg = DecodeTex(browTex, options);
+            using var mouthImg = DecodeTex(mouthTex, options);
+            using var pupilImg = DecodeTex(pupilTex, options);
+
+            // 1. Build crisp 1024x1024 UV1 face overlay
+            const int Uv1Size = 1024;
+            using var faceUv1 = new Image<Rgba32>(Uv1Size, Uv1Size);
+
+            float GetS(string k, float def) => scalarParams.TryGetValue(k, out var v) && float.IsFinite(v) ? v : def;
+
+            void StampCell(
+                Image<Rgba32> sheet,
+                int gridN,
+                float uCenter,
+                float vCenter,
+                float spanU,
+                float spanV,
+                bool mirrorX,
+                Image<Rgba32>? chromaPupil = null)
+            {
+                int cw = Math.Max(1, sheet.Width / gridN);
+                int ch = Math.Max(1, sheet.Height / gridN);
+
+                // Pre-scan bright green sclera mask bbox in cell (0,0) when replacing with PupilMap
+                float gcx = 0.5f, gcy = 0.5f, gw = 0.25f, gh = 0.25f;
+                if (chromaPupil is not null)
+                {
+                    int minGx = cw, maxGx = 0, minGy = ch, maxGy = 0;
+                    for (int y = 0; y < ch; y++)
+                    {
+                        for (int x = 0; x < cw; x++)
+                        {
+                            var px = sheet[x, y];
+                            if (px.A > 128 && px.G > 140 && px.G > px.R * 1.4f && px.G > px.B * 1.4f)
+                            {
+                                if (x < minGx) minGx = x;
+                                if (x > maxGx) maxGx = x;
+                                if (y < minGy) minGy = y;
+                                if (y > maxGy) maxGy = y;
+                            }
+                        }
+                    }
+                    if (maxGx > minGx && maxGy > minGy)
+                    {
+                        gcx = (minGx + maxGx) * 0.5f / cw;
+                        gcy = (minGy + maxGy) * 0.5f / ch;
+                        gw = MathF.Max(0.05f, (maxGx - minGx) / (float)cw);
+                        gh = MathF.Max(0.05f, (maxGy - minGy) / (float)ch);
+                    }
+                }
+
+                int xStart = Math.Clamp((int)MathF.Floor((uCenter - spanU * 0.5f) * Uv1Size), 0, Uv1Size - 1);
+                int xEnd = Math.Clamp((int)MathF.Ceiling((uCenter + spanU * 0.5f) * Uv1Size), 0, Uv1Size - 1);
+                int yStart = Math.Clamp((int)MathF.Floor((vCenter - spanV * 0.5f) * Uv1Size), 0, Uv1Size - 1);
+                int yEnd = Math.Clamp((int)MathF.Ceiling((vCenter + spanV * 0.5f) * Uv1Size), 0, Uv1Size - 1);
+
+                for (int py = yStart; py <= yEnd; py++)
+                {
+                    float v = (py + 0.5f) / Uv1Size;
+                    float localV = (v - vCenter) / MathF.Max(spanV, 0.01f) + 0.5f;
+                    if (localV < 0f || localV > 1f) continue;
+
+                    for (int px = xStart; px <= xEnd; px++)
+                    {
+                        float u = (px + 0.5f) / Uv1Size;
+                        float localU = (u - uCenter) / MathF.Max(spanU, 0.01f) + 0.5f;
+                        if (mirrorX) localU = 1f - localU;
+                        if (localU < 0f || localU > 1f) continue;
+
+                        float sheetU = localU / gridN;
+                        float sheetV = localV / gridN;
+                        var sampled = SampleBilinear(sheet, sheetU, sheetV);
+                        if (sampled.A < 8) continue;
+
+                        // Replace green sclera chroma-key with PupilMap!
+                        if (chromaPupil is not null
+                            && sampled.A > 110
+                            && sampled.G > 130
+                            && sampled.G > sampled.R * 1.35f
+                            && sampled.G > sampled.B * 1.35f)
+                        {
+                            float pu = (localU - gcx) / MathF.Max(gw * 1.35f, 0.05f) + 0.5f;
+                            float pv = (localV - gcy) / MathF.Max(gh * 1.35f, 0.05f) + 0.5f;
+                            var pCol = SampleBilinear(chromaPupil, Math.Clamp(pu, 0f, 1f), Math.Clamp(pv, 0f, 1f));
+                            sampled = new Rgba32(pCol.R, pCol.G, pCol.B, sampled.A);
+                        }
+
+                        faceUv1[px, py] = AlphaBlend(faceUv1[px, py], sampled);
+                    }
+                }
+            }
+
+            if (eyeImg is not null)
+            {
+                int eyeN = DetectFlipbookGridSize(eyeImg, 3);
+                float eyeOffX = GetS("FB_EyeUVOffsetX", 0.17f);
+                float eyeOffY = GetS("FB_EyeUVOffsetY", 0.03f);
+                float eyeS = MathF.Max(0.25f, GetS("FB_EyeUVScale", 0.90f));
+                float eyeSX = MathF.Max(0.25f, GetS("FB_EyeUVScaleX", 1.0f));
+                float eyeSY = MathF.Max(0.25f, GetS("FB_EyeUVScaleY", 1.0f));
+                float spanU = Math.Clamp(0.36f / (eyeS * eyeSX), 0.14f, 0.58f);
+                float spanV = Math.Clamp(0.36f / (eyeS * eyeSY), 0.14f, 0.58f);
+                StampCell(eyeImg, eyeN, 0.5f - eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: false, pupilImg);
+                StampCell(eyeImg, eyeN, 0.5f + eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: true, pupilImg);
+            }
+
+            if (browImg is not null)
+            {
+                int browN = DetectFlipbookGridSize(browImg, 3);
+                float browOffX = GetS("FB_BrowUVOffsetX", 0.16f);
+                float browOffY = GetS("FB_BrowUVOffsetY", 0.03f);
+                float browS = MathF.Max(0.25f, GetS("FB_BrowUVScale", 0.90f));
+                float browSX = MathF.Max(0.25f, GetS("FB_BrowUVScaleX", 0.85f));
+                float browSY = MathF.Max(0.25f, GetS("FB_BrowUVScaleY", 0.85f));
+                float spanU = Math.Clamp(0.32f / (browS * browSX), 0.12f, 0.55f);
+                float spanV = Math.Clamp(0.32f / (browS * browSY), 0.12f, 0.55f);
+                StampCell(browImg, browN, 0.5f - browOffX, 0.5f - browOffY - 0.045f, spanU, spanV, mirrorX: false);
+                StampCell(browImg, browN, 0.5f + browOffX, 0.5f - browOffY - 0.045f, spanU, spanV, mirrorX: true);
+            }
+
+            // Determine if this material uses UDIM-shifted mouth UV1 (e.g. Charlie: head UV1.X in [-1,0] with FB_MouthUVOffsetX=1.0)
+            float mouthRawOffX = GetS("FB_MouthUVOffsetX", 0.0f);
+            float mouthUdimShift = MathF.Abs(mouthRawOffX) >= 0.75f ? MathF.Round(mouthRawOffX) : 0f;
+            float mouthLocalOffX = mouthRawOffX - mouthUdimShift;
+
+            if (mouthImg is not null)
+            {
+                int mouthN = DetectFlipbookGridSize(mouthImg, 4);
+                float mouthOffY = GetS("FB_MouthUVOffsetY", eyeImg is not null ? -0.28f : 0.08f);
+                float mouthS = MathF.Max(0.25f, GetS("FB_MouthUVScale", eyeImg is not null ? 0.72f : 0.80f));
+                float mouthSX = MathF.Max(0.25f, GetS("FB_MouthUVScaleX", eyeImg is not null ? 0.77f : 1.0f));
+                float mouthSY = MathF.Max(0.25f, GetS("FB_MouthUVScaleY", eyeImg is not null ? 0.62f : 1.0f));
+                float spanU = Math.Clamp((eyeImg is not null ? 0.20f : 0.60f) / (mouthS * mouthSX), 0.14f, 0.82f);
+                float spanV = Math.Clamp((eyeImg is not null ? 0.14f : 0.52f) / (mouthS * mouthSY), 0.10f, 0.72f);
+                // For ToonFE skins without FB_EyeFlipbookTexture (Charlie/Vaggie), UV1 on the head maps directly to the lower face/mouth
+                float vCenter = eyeImg is not null ? (0.5f - mouthOffY) : (0.58f + mouthOffY);
+                StampCell(mouthImg, mouthN, 0.5f + mouthLocalOffX, Math.Clamp(vCenter, 0.15f, 0.85f), spanU, spanV, mirrorX: false);
+            }
+
+            // Prepare 3D vertex-color eyeball & pupil baking parameters (for M_SmoothGriffin_Parent skins: Charlie, Vaggie, etc.)
+            bool bake3dEyes = eyeImg is null && hasEyeballColor;
+            var eyeballRgba = bake3dEyes
+                ? new Rgba32(LinToSrgbByte(eyeballLin.R), LinToSrgbByte(eyeballLin.G), LinToSrgbByte(eyeballLin.B), 255)
+                : new Rgba32(252, 237, 174, 255);
+            var pupilRgba = hasPupilColor
+                ? new Rgba32(LinToSrgbByte(pupilLin.R), LinToSrgbByte(pupilLin.G), LinToSrgbByte(pupilLin.B), 255)
+                : new Rgba32(220, 35, 45, 255);
+            vecParams.TryGetValue("PupilOffset_L", out var pupilOffL);
+            vecParams.TryGetValue("PupilOffset_R", out var pupilOffR);
+            float pupilScale = Math.Clamp(GetS("PupilMap_Scale", 1.5f), 0.5f, 5.0f);
+            bool pupilIs2x1 = pupilImg is not null && pupilImg.Width >= pupilImg.Height * 1.75;
+
+            var hiddenBuckets = BuildHiddenToonBuckets(scalarParams, vecParams, out var hideMask);
+            FColor[]? colors = lod.VertexColors is { Length: > 0 } ? lod.VertexColors[0].Colors : null;
+
+            // 2. Rasterize UV1 face overlay + 3D vertex-color eyes directly onto UV0 baseImg across every visible head triangle!
+            var extraUv1 = lod.ExtraUvs[0];
+            int bw = baseImg.Width;
+            int bh = baseImg.Height;
+            for (int f = 0; f < section.NumFaces; f++)
+            {
+                int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+
+                // Skip triangles belonging to hidden ToonFE expressions (Hide Element XX = 1.0)
+                if (colors is not null && hiddenBuckets.Count > 0
+                    && IsHiddenToonTriangle(colors[i0], colors[i1], colors[i2], hiddenBuckets, hideMask))
+                {
+                    continue;
+                }
+
+                // Identify visible 3D eyeball triangles (FB_EyeVertexColorChannel = Green, R ~ 0, 0.05 < G < 0.85)
+                bool is3dEyeTri = false;
+                if (bake3dEyes && colors is not null)
+                {
+                    float avgR = (colors[i0].R + colors[i1].R + colors[i2].R) / (3f * 255f);
+                    float avgG = (colors[i0].G + colors[i1].G + colors[i2].G) / (3f * 255f);
+                    float avgB = (colors[i0].B + colors[i1].B + colors[i2].B) / (3f * 255f);
+                    is3dEyeTri = avgR < 0.08f && avgB < 0.08f && avgG > 0.04f && avgG < 0.85f;
+                }
+
+                var u0a = (Vector2)lod.Vertices[i0].Uv;
+                var u0b = (Vector2)lod.Vertices[i1].Uv;
+                var u0c = (Vector2)lod.Vertices[i2].Uv;
+
+                var u1a = (Vector2)extraUv1[i0];
+                var u1b = (Vector2)extraUv1[i1];
+                var u1c = (Vector2)extraUv1[i2];
+
+                // Skip triangles outside the face UV1 region
+                if (MathF.Abs(u1a.X) <= 0.001f && MathF.Abs(u1a.Y) <= 0.001f
+                    && MathF.Abs(u1b.X) <= 0.001f && MathF.Abs(u1b.Y) <= 0.001f
+                    && MathF.Abs(u1c.X) <= 0.001f && MathF.Abs(u1c.Y) <= 0.001f)
+                    continue;
+
+                float ax = u0a.X * (bw - 1), ay = u0a.Y * (bh - 1);
+                float bx = u0b.X * (bw - 1), by = u0b.Y * (bh - 1);
+                float cx = u0c.X * (bw - 1), cy = u0c.Y * (bh - 1);
+
+                float denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+                if (MathF.Abs(denom) < 1e-4f) continue;
+                float invDenom = 1f / denom;
+
+                int minX = Math.Clamp((int)MathF.Floor(MathF.Min(ax, MathF.Min(bx, cx))) - 1, 0, bw - 1);
+                int maxX = Math.Clamp((int)MathF.Ceiling(MathF.Max(ax, MathF.Max(bx, cx))) + 1, 0, bw - 1);
+                int minY = Math.Clamp((int)MathF.Floor(MathF.Min(ay, MathF.Min(by, cy))) - 1, 0, bh - 1);
+                int maxY = Math.Clamp((int)MathF.Ceiling(MathF.Max(ay, MathF.Max(by, cy))) + 1, 0, bh - 1);
+
+                for (int py = minY; py <= maxY; py++)
+                {
+                    for (int px = minX; px <= maxX; px++)
+                    {
+                        float w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) * invDenom;
+                        float w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) * invDenom;
+                        float w2 = 1f - w0 - w1;
+                        if (w0 < -0.01f || w1 < -0.01f || w2 < -0.01f) continue;
+
+                        float rawU = w0 * u1a.X + w1 * u1b.X + w2 * u1c.X;
+                        float rawV = w0 * u1a.Y + w1 * u1b.Y + w2 * u1c.Y;
+
+                        if (is3dEyeTri)
+                        {
+                            // Preserve existing crisp black cartoon eyelash outlines on baseImg
+                            var curPx = baseImg[px, py];
+                            float curLum = (curPx.R * 0.299f + curPx.G * 0.587f + curPx.B * 0.114f) / 255f;
+                            if (curLum < 0.14f) continue;
+
+                            bool isRightEye = rawU >= 1.0f;
+                            float eu = rawU - MathF.Floor(rawU);
+                            float ev = Math.Clamp(rawV, 0f, 1f);
+                            var pOff = isRightEye ? pupilOffR : pupilOffL;
+
+                            Rgba32 eyeOut = eyeballRgba;
+                            if (pupilImg is not null)
+                            {
+                                // Keep PupilMap centered inside the visible eyeball UV1 tile (clamping extreme UE shader scales like 3.0)
+                                float effScale = Math.Clamp(pupilScale, 0.85f, 1.45f);
+                                float su = (eu - 0.5f) * effScale + 0.5f - pOff.R * 0.08f;
+                                float sv = (ev - 0.5f) * effScale + 0.5f + pOff.G * 0.08f;
+                                if (su >= 0f && su <= 1f && sv >= 0f && sv <= 1f)
+                                {
+                                    float texU = pupilIs2x1 ? su * 0.5f : su;
+                                    var pSample = SampleBilinear(pupilImg, texU, sv);
+                                    float pLum = (pSample.R * 0.299f + pSample.G * 0.587f + pSample.B * 0.114f) / 255f;
+                                    bool isPinkScleraKey = pSample.R > pSample.G + 35 && pSample.R > pSample.B + 35;
+                                    if (!isPinkScleraKey)
+                                    {
+                                        if (pLum < 0.28f)
+                                            eyeOut = new Rgba32(18, 10, 14, 255); // crisp dark pupil center
+                                        else if (pLum > 0.78f)
+                                            eyeOut = pSample; // bright cream/white iris ring
+                                        else
+                                            eyeOut = pupilRgba;
+                                    }
+                                }
+                            }
+                            else
+                            {
+                                // Crisp vertical-oval cartoon iris & pupil (Charlie Morningstar style)
+                                float cxEye = 0.5f + pOff.R * 0.25f;
+                                float cyEye = 0.5f - pOff.G * 0.25f;
+                                float rx = 0.17f / MathF.Sqrt(pupilScale);
+                                float ry = 0.26f / MathF.Sqrt(pupilScale);
+                                float dx = (eu - cxEye) / rx;
+                                float dy = (ev - cyEye) / ry;
+                                float d2 = dx * dx + dy * dy;
+                                if (d2 <= 0.38f)
+                                    eyeOut = new Rgba32(18, 8, 12, 255); // sleek black pupil center
+                                else if (d2 <= 1.0f)
+                                    eyeOut = pupilRgba; // vivid iris (e.g. Charlie's crimson red)
+                            }
+                            baseImg[px, py] = eyeOut;
+                            continue;
+                        }
+
+                        // Main head / face UV1 projection (apply UDIM shift when FB_MouthUVOffsetX shifts [-1,0] -> [0,1])
+                        float shiftedU = rawU + mouthUdimShift;
+                        if (shiftedU < -0.02f || shiftedU > 1.02f) continue;
+                        float fU = Math.Clamp(shiftedU, 0f, 1f);
+                        float fV = Math.Clamp(rawV, 0f, 1f);
+                        var overlay = SampleBilinear(faceUv1, fU, fV);
+                        if (overlay.A > 4)
+                        {
+                            baseImg[px, py] = AlphaBlend(baseImg[px, py], overlay);
+                        }
+                    }
+                }
+            }
+
+            using var ms = new MemoryStream();
+            baseImg.SaveAsPng(ms);
+            ImageBuilder bakedImg = ms.ToArray();
+            bakedImg.Name = $"{rawMat.Name}_BakedFace";
+            matBuilder.WithChannelImage(KnownChannel.BaseColor, bakedImg);
+        }
+        catch { }
+    }
+
     private static void ApplyMaterialParamPatch(
         MaterialBuilder builder,
         MaterialParamPatch patch,
@@ -2910,6 +3579,80 @@ public static class Program
         }
     }
 
+    /// <summary>
+    /// Reads UE5 ToonFE "Hide Element 01..06" scalar parameters + "Hide Vertex Channel" vector mask
+    /// used by Fortnite cartoon/anime skins (e.g. Charlie Morningstar, Vaggie) to hide alternate
+    /// stacked 3D eye/eyebrow expression meshes via vertex color buckets (0.10, 0.15, ..., 0.60).
+    /// </summary>
+    private static List<float> BuildHiddenToonBuckets(
+        Dictionary<string, float> scalarParams,
+        Dictionary<string, FLinearColor> vecParams,
+        out Vector3 channelMask)
+    {
+        var buckets = new List<float>();
+        channelMask = new Vector3(1f, 1f, 0f);
+        if (vecParams.TryGetValue("Hide Vertex Channel", out var hvc))
+        {
+            channelMask = new Vector3(hvc.R, hvc.G, hvc.B);
+        }
+
+        (string Name, float Bucket)[] defs =
+        [
+            ("Hide Element 01", 0.10f),
+            ("Hide Element 0_5", 0.15f),
+            ("Hide Element 02", 0.20f),
+            ("Hide Element 1_5", 0.25f),
+            ("Hide Element 03", 0.30f),
+            ("Hide Element 2_5", 0.35f),
+            ("Hide Element 04", 0.40f),
+            ("Hide Element 3_5", 0.45f),
+            ("Hide Element 05", 0.50f),
+            ("Hide Element 4_5", 0.55f),
+            ("Hide Element 06", 0.60f),
+        ];
+
+        foreach (var (pName, bucketVal) in defs)
+        {
+            if (scalarParams.TryGetValue(pName, out var val) && val >= 0.5f)
+            {
+                buckets.Add(bucketVal);
+            }
+        }
+        return buckets;
+    }
+
+    private static bool IsHiddenToonTriangle(
+        FColor c0,
+        FColor c1,
+        FColor c2,
+        List<float> hiddenBuckets,
+        Vector3 channelMask)
+    {
+        if (hiddenBuckets.Count == 0) return false;
+        float r = (c0.R + c1.R + c2.R) / (3f * 255f);
+        float g = (c0.G + c1.G + c2.G) / (3f * 255f);
+        float b = (c0.B + c1.B + c2.B) / (3f * 255f);
+
+        // Main white head / body vertices (1,1,1) or pure black (0,0,0) are NEVER hidden
+        if (r > 0.92f && g > 0.92f && b > 0.92f) return false;
+        if (r < 0.04f && g < 0.04f && b < 0.04f) return false;
+
+        bool MatchesBucket(float v)
+        {
+            if (v < 0.05f || v > 0.70f) return false;
+            for (int i = 0; i < hiddenBuckets.Count; i++)
+            {
+                if (MathF.Abs(v - hiddenBuckets[i]) <= 0.024f) return true;
+            }
+            return false;
+        }
+
+        if (channelMask.X > 0.5f && MatchesBucket(r)) return true;
+        if (channelMask.Y > 0.5f && MatchesBucket(g)) return true;
+        if (channelMask.Z > 0.5f && MatchesBucket(b)) return true;
+        return false;
+    }
+
     private static void PopulateMeshSections<TVertex>(
         IMeshBuilder<MaterialBuilder> builder,
         MeshLodDto<TVertex> lod,
@@ -2944,12 +3687,66 @@ public static class Program
                 materialCache
             );
 
+            UMaterialInterface? sectionRawMat = overrideMat;
+            if (sectionRawMat is null && slot?.Material is { } slotRef && !slotRef.IsNull)
+            {
+                try { slotRef.TryLoad<UMaterialInterface>(out sectionRawMat); } catch { }
+            }
+            if (variantState is not null && sectionRawMat is not null)
+            {
+                var swapped = variantState.TrySwapMaterial(sectionRawMat);
+                if (swapped is not null) sectionRawMat = swapped;
+            }
+
+            // If this head material uses UE5 2D Flipbook Face layers or 3D ToonFE vertex-color eyes,
+            // bake them directly onto BaseColor (UV0) using this section's exact triangle UV0->UV1 map!
+            if (isSkinned && lod.ExtraUvs.Length > 0 && sectionRawMat is not null)
+            {
+                TryBakeFlipbookFaceOntoMaterial(sectionRawMat, mat, lod, section, options);
+            }
+
+            // Read ToonFE Hide Element 01..06 vertex-color expression filter so stacked hidden
+            // eye/eyebrow expression cards never clutter the default neutral pose!
+            List<float>? hiddenBuckets = null;
+            Vector3 hideMask = new Vector3(1f, 1f, 0f);
+            if (colors is not null && sectionRawMat is UMaterialInstanceConstant)
+            {
+                var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+                var hVec = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+                var hScal = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+                CollectMaterialInstanceChainParams(sectionRawMat, hTex, hVec, hScal);
+                var candidateBuckets = BuildHiddenToonBuckets(hScal, hVec, out hideMask);
+                if (candidateBuckets.Count > 0)
+                {
+                    // Safety check: only enable filtering if at least 1 triangle survives
+                    int visibleCount = 0;
+                    for (int jf = 0; jf < section.NumFaces; jf++)
+                    {
+                        var fi0 = lod.Indices[section.FirstIndex + jf * 3 + 0];
+                        var fi1 = lod.Indices[section.FirstIndex + jf * 3 + 1];
+                        var fi2 = lod.Indices[section.FirstIndex + jf * 3 + 2];
+                        if (!IsHiddenToonTriangle(colors[fi0], colors[fi1], colors[fi2], candidateBuckets, hideMask))
+                        {
+                            visibleCount++;
+                            break;
+                        }
+                    }
+                    if (visibleCount > 0) hiddenBuckets = candidateBuckets;
+                }
+            }
+
             var prim = builder.UsePrimitive(mat);
             for (int j = 0; j < section.NumFaces; j++)
             {
                 var idx0 = lod.Indices[section.FirstIndex + j * 3 + 0];
                 var idx1 = lod.Indices[section.FirstIndex + j * 3 + 1];
                 var idx2 = lod.Indices[section.FirstIndex + j * 3 + 2];
+
+                if (colors is not null && hiddenBuckets is not null
+                    && IsHiddenToonTriangle(colors[idx0], colors[idx1], colors[idx2], hiddenBuckets, hideMask))
+                {
+                    continue;
+                }
 
                 var vert1 = lod.Vertices[idx0];
                 var vert2 = lod.Vertices[idx1];
@@ -3123,7 +3920,8 @@ public static class Program
     private static string? ExportEmoteAnimationWithPropsAndVfx(
         UAnimationAsset animAsset,
         string clipName,
-        string outputGlbPath)
+        string outputGlbPath,
+        List<ResolvedMeshPart>? extraToyProps = null)
     {
         var (animSet, animDiag) = ConvertAnimsResilient(animAsset);
         if (animSet.Sequences.Count == 0)
@@ -3403,18 +4201,43 @@ public static class Program
                         .WithLocalRotation(Quaternion.Normalize(extraRot * rotOff))
                         .WithLocalScale(SanitizeScale(extraScale * scaleOff));
 
-                    // Optional synchronized prop animation (e.g. Stiltin' bamboo stilts, Claymore sword!)
-                    CAnimSequence? propAnimSeq = null;
+                    // Optional synchronized prop animation (e.g. FearCatch speeder/thermos, Stiltin' stilts, Claymore sword!)
+                    List<CAnimSequence>? propAnimSeqs = null;
+                    float propTotalDur = 0f;
+                    UAnimationAsset? loadedPropAnimAsset = null;
                     if (TryLoadReferencedObject<UAnimationAsset>(target, "SkeletalMeshPropAnimation", out var propAnimAsset)
                         && propAnimAsset is not null)
                     {
+                        loadedPropAnimAsset = propAnimAsset;
                         try
                         {
                             var (pSet, _) = ConvertAnimsResilient(propAnimAsset);
-                            propAnimSeq = pSet.Sequences.FirstOrDefault(s => s.NumFrames > 0 && s.Tracks.Count > 0);
+                            var validPropSeqs = pSet.Sequences
+                                .Where(s => !s.IsAdditive && s.NumFrames > 0 && s.Tracks.Count > 0)
+                                .OrderBy(s => s.StartPos)
+                                .ToList();
+                            if (validPropSeqs.Count == 0)
+                                validPropSeqs = pSet.Sequences.Where(s => s.NumFrames > 0 && s.Tracks.Count > 0).ToList();
+                            if (validPropSeqs.Count > 0)
+                            {
+                                propAnimSeqs = validPropSeqs;
+                                propTotalDur = pSet.TotalAnimTime > 0.05f
+                                    ? pSet.TotalAnimTime
+                                    : validPropSeqs.Sum(s => s.AnimEndTime > 0.01f ? s.AnimEndTime : s.NumFrames / (s.FramesPerSecond > 1f ? s.FramesPerSecond : 30f));
+                            }
                         }
                         catch { }
                     }
+
+                    // CRITICAL TIMELINE SYNC:
+                    // Many Fortnite prop montages (e.g. Emote_FearCatch_CMM_Prop_FE_M, 7.2s) are authored
+                    // across the FULL character montage timeline (t=0..7.2s) even though SpawnProp triggers at t=0.333s!
+                    // Shifting them by +startTime caused 10-frame lag between the character's hands and the prop.
+                    float effectivePropStartOffset =
+                        (propTotalDur > 0.05f && totalDuration > 0.1f && propTotalDur >= totalDuration - 0.15f)
+                            ? 0f
+                            : startTime;
+                    float effectivePropMaxDur = effectivePropStartOffset <= 0.001f ? totalDuration : duration;
 
                     int exportedPropMeshes = 0;
                     foreach (var pp in propParts)
@@ -3430,10 +4253,17 @@ public static class Program
                                 var propBones = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
                                 var propJoints = MergeSkeletonBones(pDto.Bones, propMountNode, propBones, propPrefix);
 
-                                // Sample synchronized prop bone keyframes onto the SAME clip timeline!
-                                if (propAnimSeq is not null)
+                                // Sample ALL segments of synchronized prop bone keyframes (rot + pos + scale!) onto the clip timeline!
+                                if (propAnimSeqs is not null && propAnimSeqs.Count > 0)
                                 {
-                                    ApplyPropAnimationToNodes(propAnimSeq, pDto.Bones, propJoints, clipName, startTime, duration);
+                                    ApplyPropAnimationsToNodes(
+                                        propAnimSeqs,
+                                        pDto.Bones,
+                                        propJoints,
+                                        clipName,
+                                        effectivePropStartOffset,
+                                        effectivePropMaxDur
+                                    );
                                 }
 
                                 var pMeshBuilder = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexJoints4>($"{propNodeName}_{pp.Name}");
@@ -3480,6 +4310,81 @@ public static class Program
                         catch { }
                     }
 
+                    // Also extract timed Niagara / Particle VFX notifies embedded inside SkeletalMeshPropAnimation
+                    // (e.g. FearCatch GhostBeam, Thrusters, Ghost, PropSpawn live on the prop montage!)
+                    if (loadedPropAnimAsset is not null
+                        && loadedPropAnimAsset.TryGetValue(out FStructFallback[] propNotifies, "Notifies")
+                        && propNotifies is not null)
+                    {
+                        foreach (var pn in propNotifies)
+                        {
+                            try
+                            {
+                                UObject? pTgt = null;
+                                if (pn.TryGetValue(out FPackageIndex pStateRef, "NotifyStateClass") && !pStateRef.IsNull)
+                                    pStateRef.TryLoad(out pTgt);
+                                else if (pn.TryGetValue(out FPackageIndex pNotifyRef, "Notify") && !pNotifyRef.IsNull)
+                                    pNotifyRef.TryLoad(out pTgt);
+                                if (pTgt is null) continue;
+                                var pType = pTgt.ExportType;
+                                if (!pType.Contains("Niagara", StringComparison.OrdinalIgnoreCase)
+                                    && !pType.Contains("Particle", StringComparison.OrdinalIgnoreCase))
+                                    continue;
+
+                                float pStart = effectivePropStartOffset + ExtractNotifyStartTime(pn);
+                                float pDur = 0f;
+                                pn.TryGetValue(out pDur, "Duration");
+                                if (pDur <= 0.05f) pDur = 0.85f;
+
+                                string pTmpl = "";
+                                foreach (var tProp in new[] { "Template", "PSTemplate", "NiagaraSystem", "SystemTemplate" })
+                                {
+                                    if (pTgt.TryGetValue(out FPackageIndex tPkg, tProp) && !tPkg.IsNull)
+                                    {
+                                        pTmpl = tPkg.Name;
+                                        break;
+                                    }
+                                    if (pTgt.TryGetValue(out FSoftObjectPath tSoft, tProp) && !string.IsNullOrWhiteSpace(tSoft.AssetPathName.Text))
+                                    {
+                                        pTmpl = Path.GetFileNameWithoutExtension(NormalizeAssetObjectPath(tSoft.AssetPathName.Text));
+                                        break;
+                                    }
+                                }
+
+                                Vector3 pLocOff = Vector3.Zero;
+                                if (pTgt.TryGetValue(out FVector plv, "LocationOffset"))
+                                    pLocOff = (Vector3)Gltf.SwapYZ(plv * UnitScale);
+
+                                string pSock = resolvedBoneName;
+                                if (pTgt.TryGetValue(out FName psn, "SocketName") && !string.IsNullOrWhiteSpace(psn.Text)
+                                    && psn.Text != "None" && !psn.Text.Equals("root", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    pSock = $"prop{propIdx}__{psn.Text}";
+                                }
+
+                                vfxMeta.Add(new JsonObject
+                                {
+                                    ["name"] = pTgt.Name,
+                                    ["templateName"] = string.IsNullOrWhiteSpace(pTmpl) ? pType : pTmpl,
+                                    ["socketName"] = pSock,
+                                    ["locationOffset"] = new JsonArray(
+                                        MathF.Round(pLocOff.X, 4),
+                                        MathF.Round(pLocOff.Y, 4),
+                                        MathF.Round(pLocOff.Z, 4)
+                                    ),
+                                    ["startTime"] = MathF.Round(pStart, 3),
+                                    ["duration"] = MathF.Round(pDur, 3),
+                                    ["sizeMultiplier"] = 1.0f,
+                                    ["spawnCountMultiplier"] = 1.0f,
+                                    ["colorA"] = TryReadHexColor(pTgt, "ColorA") ?? TryReadHexColor(pTgt, "Color") ?? TryReadHexColor(pTgt, "PrimaryColor"),
+                                    ["colorB"] = TryReadHexColor(pTgt, "ColorB") ?? TryReadHexColor(pTgt, "SecondaryColor"),
+                                    ["colorC"] = TryReadHexColor(pTgt, "ColorC")
+                                });
+                            }
+                            catch { }
+                        }
+                    }
+
                     if (exportedPropMeshes > 0)
                     {
                         propsMeta.Add(new JsonObject
@@ -3490,7 +4395,7 @@ public static class Program
                             ["originalSocket"] = socketName,
                             ["startTime"] = MathF.Round(startTime, 3),
                             ["duration"] = MathF.Round(duration, 3),
-                            ["hasPropAnim"] = propAnimSeq is not null
+                            ["hasPropAnim"] = propAnimSeqs is not null && propAnimSeqs.Count > 0
                         });
                         propIdx++;
                     }
@@ -3556,6 +4461,74 @@ public static class Program
                         ["colorC"] = colorC
                     });
                 }
+            }
+        }
+
+        // Mount Toy 3D actor prop (Basketball, Golfball, BeachBall, WaterBalloon, Frisbee, etc.)
+        // in the character's right throwing hand if the animation montage didn't spawn a prop itself!
+        if (extraToyProps is { Count: > 0 } && propsMeta.Count == 0)
+        {
+            var meshExportOpts = new ExportOptions(textureFormat: ETextureFormat.Png, exportMaterials: true);
+            var meshSession = new ExportSession(meshExportOpts);
+            var meshMatFormat = new GltfMaterialFormat(meshExportOpts, meshSession);
+            var meshMatCache = new Dictionary<string, MaterialBuilder>(StringComparer.OrdinalIgnoreCase);
+
+            int toyPropIdx = propsMeta.Count;
+            string toySocket = boneByName.ContainsKey("weapon_r") ? "weapon_r"
+                : boneByName.ContainsKey("hand_r") ? "hand_r"
+                : "root";
+            var (parentBoneNode, resolvedBoneName, extraLoc, extraRot, extraScale) =
+                ResolveSocketToBoneNode(toySocket, boneByName, socketMap, armatureRoot);
+
+            string propNodeName = $"EMOTE_PROP_{toyPropIdx}__{resolvedBoneName}";
+            var propMountNode = parentBoneNode
+                .CreateNode(propNodeName)
+                .WithLocalTranslation(extraLoc)
+                .WithLocalRotation(extraRot)
+                .WithLocalScale(extraScale);
+
+            int exportedToyMeshes = 0;
+            foreach (var tp in extraToyProps)
+            {
+                try
+                {
+                    if (tp.SkeletalMesh is not null)
+                    {
+                        using var pDto = new SkeletalMeshDto(tp.SkeletalMesh, meshExportOpts);
+                        if (pDto.LODs.Count == 0) continue;
+                        var propPrefix = $"prop{toyPropIdx}__";
+                        var propBones = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
+                        var propJoints = MergeSkeletonBones(pDto.Bones, propMountNode, propBones, propPrefix);
+                        var pMesh = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexJoints4>($"{tp.Name}_Prop{toyPropIdx}");
+                        PopulateMeshSections(pMesh, pDto.LODs[0], tp.MaterialOverrides, null, meshExportOpts, meshSession, meshMatFormat, meshMatCache, isSkinned: true);
+                        sceneBuilder.AddSkinnedMesh(pMesh, propMountNode.WorldMatrix, propJoints);
+                        exportedToyMeshes++;
+                    }
+                    else if (tp.StaticMesh is not null)
+                    {
+                        using var pDto = new StaticMeshDto(tp.StaticMesh, meshExportOpts);
+                        if (pDto.LODs.Count == 0) continue;
+                        var pMesh = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexEmpty>($"{tp.Name}_Prop{toyPropIdx}");
+                        PopulateMeshSections(pMesh, pDto.LODs[0], tp.MaterialOverrides, null, meshExportOpts, meshSession, meshMatFormat, meshMatCache, isSkinned: false);
+                        sceneBuilder.AddRigidMesh(pMesh, propMountNode);
+                        exportedToyMeshes++;
+                    }
+                }
+                catch { }
+            }
+
+            if (exportedToyMeshes > 0)
+            {
+                propsMeta.Add(new JsonObject
+                {
+                    ["nodeName"] = propNodeName,
+                    ["propName"] = extraToyProps[0].Name,
+                    ["socketName"] = resolvedBoneName,
+                    ["originalSocket"] = toySocket,
+                    ["startTime"] = 0f,
+                    ["duration"] = MathF.Round(totalDuration, 3),
+                    ["hasPropAnim"] = false
+                });
             }
         }
 
@@ -3669,60 +4642,105 @@ public static class Program
         return (fallbackRoot, "root", Vector3.Zero, Quaternion.Identity, Vector3.One);
     }
 
-    private static void ApplyPropAnimationToNodes(
-        CAnimSequence propSeq,
+    private static void ApplyPropAnimationsToNodes(
+        IReadOnlyList<CAnimSequence> propSeqs,
         IReadOnlyList<MeshBoneDto> propBones,
         NodeBuilder[] propJoints,
         string clipName,
         float startTimeOffset,
         float maxDuration)
     {
-        var animRef = propSeq.Skeleton.ReferenceSkeleton;
-        var animBoneInfos = animRef.FinalRefBoneInfo;
-        var animBonePoses = animRef.FinalRefBonePose;
+        int boneCount = Math.Min(propBones.Count, propJoints.Length);
+        var lastRotTime = new float[boneCount];
+        var lastPosTime = new float[boneCount];
+        var lastScaleTime = new float[boneCount];
+        var prevRotQuat = new Quaternion?[boneCount];
+        Array.Fill(lastRotTime, -1f);
+        Array.Fill(lastPosTime, -1f);
+        Array.Fill(lastScaleTime, -1f);
 
-        // Map prop mesh bone name -> prop animation skeleton track index
-        var animIdxByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
-        for (int i = 0; i < animBoneInfos.Length && i < propSeq.Tracks.Count; i++)
+        float cursorTime = 0f;
+        foreach (var propSeq in propSeqs)
         {
-            animIdxByName[animBoneInfos[i].Name.Text] = i;
-        }
+            var animRef = propSeq.Skeleton.ReferenceSkeleton;
+            var animBoneInfos = animRef.FinalRefBoneInfo;
+            var animBonePoses = animRef.FinalRefBonePose;
 
-        float fps = propSeq.FramesPerSecond > 1.0f ? propSeq.FramesPerSecond : 30.0f;
-        int numFrames = Math.Max(1, propSeq.NumFrames);
-        int step = fps > 45.0f ? 2 : 1;
-
-        for (int b = 0; b < propBones.Count && b < propJoints.Length; b++)
-        {
-            if (!animIdxByName.TryGetValue(propBones[b].Name, out int trackIdx)) continue;
-            var track = propSeq.Tracks[trackIdx];
-            if (!track.HasKeys()) continue;
-
-            var node = propJoints[b];
-            var basePose = trackIdx < animBonePoses.Length ? animBonePoses[trackIdx] : propBones[b].Transform;
-            var rotCurve = track.KeyQuat.Length > 0 ? node.UseRotation(clipName) : null;
-            var posCurve = track.KeyPos.Length > 0 ? node.UseTranslation(clipName) : null;
-
-            for (int f = 0; f < numFrames; f += step)
+            var animIdxByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < animBoneInfos.Length && i < propSeq.Tracks.Count; i++)
             {
-                float localSec = f / fps;
-                if (maxDuration > 0.05f && localSec > maxDuration + 0.05f) break;
-                float timeSec = startTimeOffset + localSec;
+                animIdxByName[animBoneInfos[i].Name.Text] = i;
+            }
 
-                var q = basePose.Rotation;
-                var p = basePose.Translation;
-                var s = basePose.Scale3D;
-                track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+            float fps = propSeq.FramesPerSecond > 1.0f ? propSeq.FramesPerSecond : 30.0f;
+            int numFrames = Math.Max(1, propSeq.NumFrames);
+            float segStart = propSeq.StartPos > cursorTime + 0.01f ? propSeq.StartPos : cursorTime;
+            float availDur = MathF.Max(1f / fps, numFrames / fps);
+            float segLen = propSeq.AnimEndTime > 0.01f ? MathF.Min(propSeq.AnimEndTime, availDur) : availDur;
+            int step = fps > 45.0f ? 2 : 1;
 
-                if (rotCurve is not null)
-                    rotCurve.SetPoint(timeSec, ToGltfQuaternion(q));
-                if (posCurve is not null)
+            for (int b = 0; b < boneCount; b++)
+            {
+                if (!animIdxByName.TryGetValue(propBones[b].Name, out int trackIdx)) continue;
+                var track = propSeq.Tracks[trackIdx];
+                if (!track.HasKeys()) continue;
+
+                var node = propJoints[b];
+                var basePose = trackIdx < animBonePoses.Length ? animBonePoses[trackIdx] : propBones[b].Transform;
+                var rotCurve = track.KeyQuat.Length > 0 ? node.UseRotation(clipName) : null;
+                var posCurve = track.KeyPos.Length > 0 ? node.UseTranslation(clipName) : null;
+                var scaleCurve = track.KeyScale.Length > 0 ? node.UseScale(clipName) : null;
+
+                for (int f = 0; f < numFrames; f += step)
                 {
-                    var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
-                    if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
-                        posCurve.SetPoint(timeSec, gp);
+                    float localSec = f / fps;
+                    if (localSec > segLen + 0.001f) break;
+                    float clipLocalSec = segStart + localSec;
+                    if (maxDuration > 0.05f && clipLocalSec > maxDuration + 0.05f) break;
+                    float timeSec = startTimeOffset + clipLocalSec;
+
+                    var q = basePose.Rotation;
+                    var p = basePose.Translation;
+                    var s = basePose.Scale3D;
+                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                    if (rotCurve is not null && timeSec > lastRotTime[b] + 0.0005f)
+                    {
+                        var gq = ToGltfQuaternion(q);
+                        if (prevRotQuat[b].HasValue && Quaternion.Dot(prevRotQuat[b]!.Value, gq) < 0f)
+                            gq = new Quaternion(-gq.X, -gq.Y, -gq.Z, -gq.W);
+                        prevRotQuat[b] = gq;
+                        lastRotTime[b] = timeSec;
+                        rotCurve.SetPoint(timeSec, gq);
+                    }
+                    if (posCurve is not null && timeSec > lastPosTime[b] + 0.0005f)
+                    {
+                        var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
+                        if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                        {
+                            lastPosTime[b] = timeSec;
+                            posCurve.SetPoint(timeSec, gp);
+                        }
+                    }
+                    if (scaleCurve is not null && timeSec > lastScaleTime[b] + 0.0005f)
+                    {
+                        var gs = (Vector3)Gltf.SwapYZ(s);
+                        if (float.IsFinite(gs.X) && float.IsFinite(gs.Y) && float.IsFinite(gs.Z))
+                        {
+                            // Clamp negative/zero scale gently to >=0.0001 to prevent singular matrix inversion in Three.js
+                            gs = new Vector3(
+                                Math.Clamp(MathF.Abs(gs.X), 0.0001f, 20f),
+                                Math.Clamp(MathF.Abs(gs.Y), 0.0001f, 20f),
+                                Math.Clamp(MathF.Abs(gs.Z), 0.0001f, 20f)
+                            );
+                            lastScaleTime[b] = timeSec;
+                            scaleCurve.SetPoint(timeSec, gs);
+                        }
+                    }
                 }
             }
+
+            cursorTime = segStart + segLen;
         }
     }
 
@@ -5267,15 +6285,36 @@ public static class Program
             {
                 var props = obj.Properties.Select(p => $"{p.Name.Text}={p.Tag?.GenericValue}").ToList();
                 object? matInfo = null;
-                if (TryLoadReferencedObject<UMaterialInterface>(obj, "ItemWrapMaterial", out var wrapMat) && wrapMat is not null)
+                UMaterialInterface? inspectedMat = obj as UMaterialInterface;
+                if (inspectedMat is null && TryLoadReferencedObject<UMaterialInterface>(obj, "ItemWrapMaterial", out var wrapMat) && wrapMat is not null)
+                    inspectedMat = wrapMat;
+                if (inspectedMat is not null)
                 {
                     var texParams = new List<string>();
                     var vecParams = new List<string>();
                     var scalarParams = new List<string>();
-                    if (wrapMat is UMaterialInstanceConstant mic)
+                    if (inspectedMat is UMaterialInstanceConstant mic)
                     {
+                        var dumpOpts = new ExportOptions(textureFormat: ETextureFormat.Png);
                         foreach (var tp in mic.TextureParameterValues)
+                        {
                             texParams.Add($"{tp.Name}={tp.ParameterValue?.Name}");
+                            if (!string.IsNullOrWhiteSpace(req.OutputDir) && tp.ParameterValue is not null)
+                            {
+                                try
+                                {
+                                    var loadedObj = tp.ParameterValue.Load();
+                                    if (loadedObj is UTexture loadedTex)
+                                    {
+                                        Directory.CreateDirectory(req.OutputDir);
+                                        var png = MaterialTextureConverter.Encode(new FMaterialTexture(loadedTex), dumpOpts);
+                                        if (png is { Length: > 0 })
+                                            File.WriteAllBytes(Path.Combine(req.OutputDir, $"{SanitizeFileName(tp.Name)}_{SanitizeFileName(loadedTex.Name)}.png"), png);
+                                    }
+                                }
+                                catch { }
+                            }
+                        }
                         foreach (var vp in mic.VectorParameterValues)
                             vecParams.Add($"{vp.Name}=({vp.ParameterValue?.R:F2},{vp.ParameterValue?.G:F2},{vp.ParameterValue?.B:F2},{vp.ParameterValue?.A:F2})");
                         foreach (var sp in mic.ScalarParameterValues)
@@ -5283,21 +6322,54 @@ public static class Program
                     }
                     matInfo = new
                     {
-                        name = wrapMat.Name,
-                        type = wrapMat.ExportType,
-                        path = wrapMat.GetPathName(),
-                        parent = (wrapMat as UMaterialInstance)?.Parent?.Name,
+                        name = inspectedMat.Name,
+                        type = inspectedMat.ExportType,
+                        path = inspectedMat.GetPathName(),
+                        parent = (inspectedMat as UMaterialInstance)?.Parent?.Name,
                         texParams,
                         vecParams,
                         scalarParams
                     };
+                }
+                object? extraInfo = null;
+                if (obj is USkeletalMesh skMesh)
+                {
+                    var mats = skMesh.Materials?.Select(m => m?.Name ?? "null").ToList() ?? [];
+                    var morphs = skMesh.MorphTargets?.Select(m => m?.Name ?? "null").Take(30).ToList() ?? [];
+                    extraInfo = new { materials = mats, morphTargetCount = skMesh.MorphTargets?.Length ?? 0, morphs };
+                }
+                else if (obj is UAnimMontage mont)
+                {
+                    var segs = mont.SlotAnimTracks.SelectMany(st => st.AnimTrack.AnimSegments.Select(s =>
+                        $"{st.SlotName.Text}: start={s.StartPos:F3} end={s.AnimEndTime:F3} loop={s.LoopingCount} anim={s.AnimReference?.Name}")).ToList();
+                    var montNotifies = mont.TryGetValue(out FStructFallback[] mn, "Notifies") && mn is not null ? mn : Array.Empty<FStructFallback>();
+                    var notifies = montNotifies.Select(n =>
+                    {
+                        float st = ExtractNotifyStartTime(n);
+                        float dur = 0f;
+                        n.TryGetValue(out dur, "Duration");
+                        UObject? tgt = null;
+                        if (n.TryGetValue(out FPackageIndex sr, "NotifyStateClass") && !sr.IsNull) sr.TryLoad(out tgt);
+                        else if (n.TryGetValue(out FPackageIndex nr, "Notify") && !nr.IsNull) nr.TryLoad(out tgt);
+                        var tProps = tgt?.Properties.Select(p => $"{p.Name.Text}={p.Tag?.GenericValue}").ToList() ?? [];
+                        return new { start = st, dur, target = tgt?.ExportType, targetName = tgt?.Name, tProps };
+                    }).ToList();
+                    extraInfo = new { length = mont.CalculateSequenceLength(), segments = segs, notifies };
                 }
                 assetInfo = new
                 {
                     name = obj.Name,
                     type = obj.ExportType,
                     props,
-                    itemWrapMaterial = matInfo
+                    material = matInfo,
+                    extra = extraInfo,
+                    vfsSources = provider.MountedVfs
+                        .Where(v => v.Files.Keys.Any(k => k.EndsWith($"{obj.Name}.uasset", StringComparison.OrdinalIgnoreCase)))
+                        .Select(v => v.Name)
+                        .ToList(),
+                    winningVfs = provider.Files.TryGetValue(
+                        provider.Files.Keys.FirstOrDefault(k => k.EndsWith($"{obj.Name}.uasset", StringComparison.OrdinalIgnoreCase)) ?? "",
+                        out var wf) ? (wf as CUE4Parse.UE4.VirtualFileSystem.VfsEntry)?.Vfs.Name : null
                 };
             }
         }

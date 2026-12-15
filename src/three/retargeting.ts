@@ -741,12 +741,24 @@ export function retargetAnimationClip(
       }
 
       const exactObj = targetNodesByLower.get(lowerName);
-      if (exactObj && (property === 'quaternion' || property === 'position')) {
+      if (
+        exactObj &&
+        (property === 'quaternion' || property === 'position' || property === 'scale')
+      ) {
         const exactNode = exactObj.name;
         const canonical = canonicalizeBoneName(nodeName);
         const isPropBone = lowerName.startsWith('prop');
         const isRoot = lowerName === 'root';
         const isAttachEmote = lowerName.startsWith('attach_emote');
+
+        if (property === 'scale' && isPropBone && track instanceof THREE.VectorKeyframeTrack) {
+          const tName = `${exactNode}.scale`;
+          if (!emittedTrackNames.has(tName)) {
+            emittedTrackNames.add(tName);
+            newTracks.push(new THREE.VectorKeyframeTrack(tName, track.times.slice(), track.values.slice()));
+          }
+          continue;
+        }
 
         if (property === 'quaternion' && track instanceof THREE.QuaternionKeyframeTrack) {
           const outValues = normalizeQuatArrayWithContinuity(track.values);
