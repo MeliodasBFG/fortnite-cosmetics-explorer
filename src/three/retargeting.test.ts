@@ -411,4 +411,61 @@ describe('Motor de compatibilidad de esqueletos, texturas PBR y retargeting 3D',
     expect(res.clip).not.toBeNull();
     expect(res.clip!.tracks.map((t) => t.name)).toContain('prop0__b_AR_Root.quaternion');
   });
+
+  it('retargetea expresiones faciales mediante delta seguro (incluye alias FACIAL_C_Jaw y cabezas rotadas 120°)', () => {
+    const targetRig = buildHumanoidReferenceRig({ convention: 'unreal' });
+    const tgtHead = targetRig.root.getObjectByName('head')!;
+    const tgtJaw = new THREE.Bone();
+    tgtJaw.name = 'FACIAL_C_Jaw';
+    // Simular una cabeza con orientación de reposo rotada 120° respecto al esqueleto fuente
+    const tgtJawRest = new THREE.Quaternion().setFromEuler(new THREE.Euler(2.1, 0.2, -0.3)).normalize();
+    tgtJaw.quaternion.copy(tgtJawRest);
+    tgtHead.add(tgtJaw);
+    inspectSkeleton(targetRig.root);
+
+    const srcRig = buildHumanoidReferenceRig({ convention: 'unreal' });
+    const srcHead = srcRig.root.getObjectByName('head')!;
+    const srcJaw = new THREE.Bone();
+    srcJaw.name = 'C_jaw';
+    const srcJawRest = new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0, 0)).normalize();
+    srcJaw.quaternion.copy(srcJawRest);
+    srcHead.add(srcJaw);
+    inspectSkeleton(srcRig.root);
+
+    // Frame 0 = reposo exacto; Frame 1 = mandíbula abierta 20°
+    const openDelta = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.35, 0, 0)).normalize();
+    const srcJawOpen = srcJawRest.clone().multiply(openDelta).normalize();
+
+    const clip = new THREE.AnimationClip('FacialEmote', 1.0, [
+      new THREE.QuaternionKeyframeTrack('pelvis.quaternion', [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('spine_01.quaternion', [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('upperarm_l.quaternion', [0, 1], [0, 0, 0, 1, 0.1, 0, 0, 0.995]),
+      new THREE.QuaternionKeyframeTrack('upperarm_r.quaternion', [0, 1], [0, 0, 0, 1, -0.1, 0, 0, 0.995]),
+      new THREE.QuaternionKeyframeTrack('thigh_l.quaternion', [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('thigh_r.quaternion', [0, 1], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack(
+        'C_jaw.quaternion',
+        [0, 1],
+        [
+          srcJawRest.x, srcJawRest.y, srcJawRest.z, srcJawRest.w,
+          srcJawOpen.x, srcJawOpen.y, srcJawOpen.z, srcJawOpen.w,
+        ]
+      ),
+    ]);
+
+    const res = retargetAnimationClip(targetRig.root, clip, 0.931, srcRig.root);
+    expect(res.report.compatible).toBe(true);
+    expect(res.clip).not.toBeNull();
+    const jawTrack = res.clip!.tracks.find((t) => t.name === 'FACIAL_C_Jaw.quaternion');
+    expect(jawTrack).toBeDefined();
+
+    // En t=0 (reposo), el cuaternión resultante debe coincidir EXACTAMENTE con tgtJawRest (0° distorsión)
+    const q0 = new THREE.Quaternion(jawTrack!.values[0], jawTrack!.values[1], jawTrack!.values[2], jawTrack!.values[3]);
+    expect(Math.abs(q0.dot(tgtJawRest))).toBeCloseTo(1.0, 4);
+
+    // En t=1 (boca abierta), debe haber rotado ~0.35 rad respecto a tgtJawRest
+    const q1 = new THREE.Quaternion(jawTrack!.values[4], jawTrack!.values[5], jawTrack!.values[6], jawTrack!.values[7]);
+    const angleDiff = 2 * Math.acos(Math.min(1, Math.abs(q1.dot(tgtJawRest))));
+    expect(angleDiff).toBeCloseTo(0.35, 2);
+  });
 });

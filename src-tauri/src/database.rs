@@ -2792,11 +2792,9 @@ impl Database {
             [],
         );
 
-        // One-time export-epoch cache refresh (v5: deterministic _OnDemand VFS precedence,
-        // ToonFE Hide Element + 2D/3D face baking, synced emote prop timelines + scale + VFX,
-        // Blueprint SuperStruct inheritance for Pets/Toys) — also remove stale disk GLBs so
-        // Tier-1 disk lookup never resurrects pre-v5 blank-face or prop-desynced GLBs!
-        const TARGET_EXPORT_EPOCH: &str = "v5";
+        // One-time export-epoch cache refresh (v6: genuine Fortnite Lobby Idle embedded on skins,
+        // refined 2D flipbook face proportions for Alastor, and facial animation tracks on emotes)
+        const TARGET_EXPORT_EPOCH: &str = "v6";
         let current_epoch: Option<String> = conn
             .query_row(
                 "SELECT value FROM pipeline_state WHERE key = 'model_export_epoch'",
@@ -2874,7 +2872,7 @@ impl Database {
                     OR (asset_kind = 'emote_animation'
                         AND resource_source = 'game_extracted'
                         AND file_path NOT IN (
-                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv4%'
+                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv5%'
                         ))",
                 [],
             )

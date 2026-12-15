@@ -722,6 +722,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   }, [pickaxeSwing?.nonce]);
 
   // Apply Retargeted Emote + 3D Props + Niagara VFX ONLY if both Skin object and Emote clip exist
+  const gliderDeployed = Boolean(lockerSources?.glider && lockerSources?.showGlider !== false);
+
   useEffect(() => {
     const activeRoot = activeRootRef.current;
     if (mixerRef.current) {
@@ -746,6 +748,18 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       setReport(null);
       setPoseSafety(null);
       onReportChange?.(null);
+
+      // Play the skin's genuine Fortnite Lobby Idle clip whenever no dance or glider is active!
+      const idleClip = skinSource.loadedAsset?.animations?.[0];
+      if (activeRoot && idleClip && !gliderDeployed) {
+        const idleMixer = new THREE.AnimationMixer(activeRoot);
+        const idleAction = idleMixer.clipAction(idleClip);
+        idleAction.setLoop(THREE.LoopRepeat, Infinity);
+        idleAction.reset().play();
+        idleMixer.update(0);
+        mixerRef.current = idleMixer;
+        actionRef.current = idleAction;
+      }
       return;
     }
 
@@ -806,7 +820,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       mountedPropsRef.current?.cleanup();
       mountedPropsRef.current = null;
     };
-  }, [skinSource, emoteSource, restartNonce, rendererNonce]);
+  }, [skinSource, emoteSource, gliderDeployed, restartNonce, rendererNonce]);
 
   useEffect(() => {
     if (actionRef.current) {

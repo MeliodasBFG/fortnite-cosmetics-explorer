@@ -980,7 +980,16 @@ public static class Program
             return Task.FromResult(0);
         }
 
-        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath);
+        // 2b. For Outfits (AthenaCharacterItemDefinition), resolve genuine Fortnite Lobby Idle montage
+        // (FrontendAnimMontageIdleOverride -> DefaultMontageLookupTable -> official Male/Female BR idle)
+        // so skins display their real Fortnite lobby stance & movement instead of a stiff T/A-pose!
+        UAnimationAsset? lobbyIdleAnim = null;
+        if (rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase))
+        {
+            lobbyIdleAnim = ResolveSkinLobbyIdleAnimation(provider, rootObj);
+        }
+
+        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim);
         if (meshErr is not null)
         {
             WriteJson(new { ok = false, error = meshErr });
@@ -2270,7 +2279,8 @@ public static class Program
         string cosmeticName,
         List<ResolvedMeshPart> parts,
         VariantApplicationState variantState,
-        string outputGlbPath)
+        string outputGlbPath,
+        UAnimationAsset? lobbyIdleAnim = null)
     {
         var options = new ExportOptions(
             meshFormat: EMeshFormat.Gltf2,
@@ -2458,9 +2468,375 @@ public static class Program
                 : $"no mesh parts could be converted for '{cosmeticName}'";
         }
 
+        // Embed genuine Fortnite Lobby Idle animation clip directly on the skin's skeleton
+        // without altering bind/rest poses (so Studio dance retargeting still sees exact rest transforms).
+        if (lobbyIdleAnim is not null && sharedBones.Count > 0)
+        {
+            TryEmbedLobbyIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
+        }
+
         var model = sceneBuilder.ToGltf2();
         model.SaveGLB(outputGlbPath);
         return null;
+    }
+
+    /// <summary>
+    /// Resolves the genuine Fortnite Lobby Idle animation for an AthenaCharacterItemDefinition:
+    /// 1) Custom per-skin `FrontendAnimMontageIdleOverride` (Alastor, Charlie, Vagatha, Aria, Po, etc.)
+    /// 2) `DefaultMontageLookupTable` (`MontageLookupDataArray` Idle entry)
+    /// 3) Official gender/body-type BR lobby idle (`Female_Commando_Idle_01_M`, `Male_Commando_Idle_01_M`, `Male_Large_Idle_01`).
+    /// </summary>
+    private static UAnimationAsset? ResolveSkinLobbyIdleAnimation(DefaultFileProvider provider, UObject skinObj)
+    {
+        // 1. Custom per-skin lobby idle override
+        foreach (var prop in new[] { "FrontendAnimMontageIdleOverride", "FrontEndAnimMontageIdleOverride", "LobbyIdleMontage" })
+        {
+            if (TryLoadReferencedObject<UAnimationAsset>(skinObj, prop, out var customIdle) && customIdle is not null)
+                return customIdle;
+        }
+
+        // 2. DefaultMontageLookupTable -> MontageLookupDataArray
+        if (TryLoadReferencedObject<UObject>(skinObj, "DefaultMontageLookupTable", out var lut) && lut is not null)
+        {
+            if (lut.TryGetValue(out FStructFallback[] entries, "MontageLookupDataArray") && entries is not null)
+            {
+                UAnimationAsset? firstValid = null;
+                foreach (var entry in entries)
+                {
+                    UAnimationAsset? candidate = null;
+                    if (entry.TryGetValue(out FSoftObjectPath softM, "AnimMontage") && !string.IsNullOrWhiteSpace(softM.AssetPathName.Text))
+                    {
+                        try { softM.TryLoad<UAnimationAsset>(out candidate); } catch { }
+                    }
+                    else if (entry.TryGetValue(out FPackageIndex pkgM, "AnimMontage") && !pkgM.IsNull)
+                    {
+                        try { pkgM.TryLoad<UAnimationAsset>(out candidate); } catch { }
+                    }
+                    if (candidate is null) continue;
+                    firstValid ??= candidate;
+                    var nm = candidate.Name;
+                    if (nm.Contains("Idle", StringComparison.OrdinalIgnoreCase)
+                        || nm.Contains("Lobby", StringComparison.OrdinalIgnoreCase))
+                    {
+                        return candidate;
+                    }
+                }
+                if (firstValid is not null) return firstValid;
+            }
+        }
+
+        // 3. Official gender/body-type BR Lobby Idle fallback from mounted game paks
+        bool isFemale = false;
+        bool isLarge = false;
+        foreach (var p in skinObj.Properties)
+        {
+            var pName = p.Name.Text ?? "";
+            var valStr = p.Tag?.GenericValue?.ToString() ?? "";
+            if (pName.Equals("Gender", StringComparison.OrdinalIgnoreCase)
+                && valStr.Contains("Female", StringComparison.OrdinalIgnoreCase))
+            {
+                isFemale = true;
+            }
+            if (valStr.Contains("XLarge", StringComparison.OrdinalIgnoreCase)
+                || valStr.Contains("Large", StringComparison.OrdinalIgnoreCase))
+            {
+                isLarge = true;
+            }
+        }
+        if (!isFemale && skinObj.Name.Contains("_F_", StringComparison.OrdinalIgnoreCase))
+            isFemale = true;
+
+        string[] fallbackPaths = isFemale
+            ? [
+                "/BRCosmetics/Animation/Game/MainPlayer/Menu/BR/Female_Commando_Idle_01_M",
+                "/Game/Animation/Game/MainPlayer/Menu/BR/Female_Commando_Idle_01_M",
+                "/BRCosmetics/Animation/Game/MainPlayer/Menu/BR/Female_LobbyIdle_HandOnHip_L_Montage",
+                "/Game/Animation/Game/MainPlayer/Menu/BR/Female_LobbyIdle_HandOnHip_L_Montage",
+                "/BRCosmetics/Animation/Game/MainPlayer/Menu/BR/Female_Commando_Idle_02_Montage",
+            ]
+            : isLarge
+                ? [
+                    "/Game/Animation/Game/MainPlayer/Menu/BR/Male_Large_Idle_01",
+                    "/Game/Animation/Game/MainPlayer/Menu/BR/Male_Commando_Idle_01_M",
+                    "/BRCosmetics/Animation/Game/MainPlayer/Menu/BR/Male_LobbyIdle_HandsDownWide_Montage",
+                ]
+                : [
+                    "/Game/Animation/Game/MainPlayer/Menu/BR/Male_Commando_Idle_01_M",
+                    "/BRCosmetics/Animation/Game/MainPlayer/Menu/BR/Male_LobbyIdle_HandsDownWide_Montage",
+                    "/Game/Animation/Game/MainPlayer/Menu/BR/Male_LobbyIdle_HandsDownWide_Montage",
+                    "/Game/Animation/Game/MainPlayer/Menu/BR/Male_commando_Idle_2_M",
+                ];
+
+        foreach (var path in fallbackPaths)
+        {
+            var loaded = LoadRequestedObject(provider, path);
+            if (loaded is UAnimationAsset anim) return anim;
+        }
+        return null;
+    }
+
+    private static bool IsSafeLobbyIdleBodyBone(string boneName)
+    {
+        var lower = boneName.Trim().ToLowerInvariant();
+        if (lower is "pelvis" or "hips"
+            or "spine_01" or "spine_02" or "spine_03" or "spine_04" or "spine_05"
+            or "neck_01" or "neck_02" or "head"
+            or "clavicle_l" or "upperarm_l" or "lowerarm_l" or "hand_l"
+            or "clavicle_r" or "upperarm_r" or "lowerarm_r" or "hand_r"
+            or "thigh_l" or "calf_l" or "foot_l" or "ball_l"
+            or "thigh_r" or "calf_r" or "foot_r" or "ball_r")
+            return true;
+        if (lower.StartsWith("thumb_") || lower.StartsWith("index_") || lower.StartsWith("middle_")
+            || lower.StartsWith("ring_") || lower.StartsWith("pinky_")
+            || lower.StartsWith("metacarpal_"))
+            return true;
+        return false;
+    }
+
+    private static bool IsFacialBoneName(string boneName)
+    {
+        if (string.IsNullOrWhiteSpace(boneName)) return false;
+        var lower = boneName.Trim().ToLowerInvariant();
+        return lower.StartsWith("l_lip") || lower.StartsWith("r_lip") || lower.StartsWith("c_lip")
+            || lower.StartsWith("l_brow") || lower.StartsWith("r_brow") || lower.StartsWith("c_brow")
+            || lower.StartsWith("l_eye") || lower.StartsWith("r_eye") || lower.StartsWith("c_eye")
+            || lower.StartsWith("l_eyeball") || lower.StartsWith("r_eyeball")
+            || lower.StartsWith("l_cheek") || lower.StartsWith("r_cheek")
+            || lower.StartsWith("l_lid") || lower.StartsWith("r_lid")
+            || lower.StartsWith("l_nose") || lower.StartsWith("r_nose") || lower.StartsWith("c_nose")
+            || lower.StartsWith("l_mouth") || lower.StartsWith("r_mouth") || lower.StartsWith("c_mouth")
+            || lower.StartsWith("c_jaw") || lower == "jaw"
+            || lower.StartsWith("tongue") || lower.StartsWith("teeth")
+            || lower.StartsWith("upper_teeth") || lower.StartsWith("lower_teeth")
+            || lower.StartsWith("facial_") || lower.StartsWith("fac_")
+            || lower.Contains("_lip_") || lower.Contains("_brow_") || lower.Contains("_eyelid");
+    }
+
+    private static Quaternion ClampQuaternionAngle(Quaternion q, float maxRadians)
+    {
+        var n = Quaternion.Normalize(q);
+        if (n.W < 0f) n = new Quaternion(-n.X, -n.Y, -n.Z, -n.W);
+        float w = Math.Clamp(n.W, -1f, 1f);
+        float halfAngle = MathF.Acos(w);
+        if (halfAngle * 2f <= maxRadians || halfAngle < 1e-5f) return n;
+        float sinHalf = MathF.Sin(halfAngle);
+        if (sinHalf < 1e-5f) return Quaternion.Identity;
+        float targetHalf = maxRadians * 0.5f;
+        float scale = MathF.Sin(targetHalf) / sinHalf;
+        return Quaternion.Normalize(new Quaternion(n.X * scale, n.Y * scale, n.Z * scale, MathF.Cos(targetHalf)));
+    }
+
+    private static Quaternion GetNodeWorldRotation(NodeBuilder node)
+    {
+        return Matrix4x4.Decompose(node.WorldMatrix, out _, out var worldRot, out _)
+            ? Quaternion.Normalize(worldRot)
+            : Quaternion.Identity;
+    }
+
+    private static void TryEmbedLobbyIdleAnimation(
+        UAnimationAsset idleAnim,
+        Dictionary<string, NodeBuilder> sharedBones,
+        string clipName)
+    {
+        try
+        {
+            var (animSet, _) = ConvertAnimsResilient(idleAnim);
+            if (animSet.Sequences.Count == 0) return;
+
+            var seq = animSet.Sequences
+                .Where(s => !s.IsAdditive && s.NumFrames > 0 && s.Tracks.Count > 0)
+                .OrderByDescending(s => s.NumFrames)
+                .FirstOrDefault()
+                ?? animSet.Sequences.FirstOrDefault(s => s.NumFrames > 0 && s.Tracks.Count > 0);
+            if (seq is null) return;
+
+            var refSkel = animSet.Skeleton.ReferenceSkeleton;
+            var boneInfos = refSkel.FinalRefBoneInfo;
+            var bonePoses = refSkel.FinalRefBonePose;
+            int boneCount = Math.Min(Math.Min(boneInfos.Length, bonePoses.Length), seq.Tracks.Count);
+            if (boneCount == 0) return;
+
+            // Precompute source world rest rotations for safe delta facial retargeting
+            var srcWorldRest = new Quaternion[boneCount];
+            for (int i = 0; i < boneCount; i++)
+            {
+                var localR = ToGltfQuaternion(bonePoses[i].Rotation);
+                int pi = boneInfos[i].ParentIndex;
+                srcWorldRest[i] = (pi >= 0 && pi < i)
+                    ? Quaternion.Normalize(srcWorldRest[pi] * localR)
+                    : localR;
+            }
+
+            // Compute pelvis height ratio so tall/short skins stay grounded on the pedestal
+            float animPelvisY = 0.931f;
+            float targetPelvisY = 0.931f;
+            for (int i = 0; i < boneCount; i++)
+            {
+                if (boneInfos[i].Name.Text.Equals("pelvis", StringComparison.OrdinalIgnoreCase))
+                {
+                    var tp = (Vector3)Gltf.SwapYZ(bonePoses[i].Translation * UnitScale);
+                    if (tp.Y > 0.2f) animPelvisY = tp.Y;
+                    break;
+                }
+            }
+            if (sharedBones.TryGetValue("pelvis", out var tgtPelvisNode))
+            {
+                float py = tgtPelvisNode.LocalTransform.Translation.Y;
+                if (py > 0.2f) targetPelvisY = py;
+            }
+            float hipScale = Math.Clamp(targetPelvisY / MathF.Max(animPelvisY, 0.2f), 0.55f, 1.45f);
+
+            // Parallel retarget helper mirror map (Hello Neighbor dfrm_*/Ret* arms)
+            var parallelMirrors = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["clavicle_l"] = ["dfrm_clavicle_l", "clavicleRet_l"],
+                ["upperarm_l"] = ["upperRetArm_l", "dfrm_upperarm_l"],
+                ["lowerarm_l"] = ["lowerRetArm_l", "dfrm_lowerarm_l"],
+                ["hand_l"] = ["handRet_l", "dfrm_hand_l"],
+                ["clavicle_r"] = ["dfrm_clavicle_r", "clavicleRet_r"],
+                ["upperarm_r"] = ["upperRetArm_r", "dfrm_upperarm_r"],
+                ["lowerarm_r"] = ["lowerRetArm_r", "dfrm_lowerarm_r"],
+                ["hand_r"] = ["handRet_r", "dfrm_hand_r"],
+            };
+
+            // Facial alias bridge (Classic Fortnite face rig <-> UE5 MetaHuman FACIAL_* rig)
+            var facialAliases = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
+            {
+                ["c_jaw"] = ["FACIAL_C_Jaw", "jaw"],
+                ["jaw"] = ["FACIAL_C_Jaw", "C_jaw"],
+                ["l_eye"] = ["FACIAL_L_Eye", "l_eyeball"],
+                ["r_eye"] = ["FACIAL_R_Eye", "r_eyeball"],
+                ["l_eyeball"] = ["L_eye", "FACIAL_L_Eye"],
+                ["r_eyeball"] = ["R_eye", "FACIAL_R_Eye"],
+                ["l_lid_upper_mid"] = ["L_eye_lid_upper_mid", "FACIAL_L_EyelidUpperA"],
+                ["r_lid_upper_mid"] = ["R_eye_lid_upper_mid", "FACIAL_R_EyelidUpperA"],
+                ["l_lid_lower_mid"] = ["L_eye_lid_lower_mid", "FACIAL_L_EyelidLowerA"],
+                ["r_lid_lower_mid"] = ["R_eye_lid_lower_mid", "FACIAL_R_EyelidLowerA"],
+                ["l_lip_corner"] = ["FACIAL_L_LipCorner"],
+                ["r_lip_corner"] = ["FACIAL_R_LipCorner"],
+            };
+
+            float fps = seq.FramesPerSecond > 1.0f ? seq.FramesPerSecond : 30.0f;
+            int numFrames = Math.Max(1, seq.NumFrames);
+            float maxIdleDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, 16.0f);
+            // Sample at ~15 fps to keep GLB compact while butter-smooth under slerp interpolation
+            int step = Math.Max(1, (int)MathF.Round(fps / 15.0f));
+
+            for (int b = 0; b < boneCount; b++)
+            {
+                var track = seq.Tracks[b];
+                if (!track.HasKeys()) continue;
+
+                var bName = boneInfos[b].Name.Text;
+                bool isBody = IsSafeLobbyIdleBodyBone(bName);
+                bool isFace = !isBody && IsFacialBoneName(bName);
+                if (!isBody && !isFace) continue;
+
+                NodeBuilder? targetNode = null;
+                if (sharedBones.TryGetValue(bName, out var exactNode))
+                {
+                    targetNode = exactNode;
+                }
+                else if (isFace && facialAliases.TryGetValue(bName, out var aliases))
+                {
+                    foreach (var al in aliases)
+                    {
+                        if (sharedBones.TryGetValue(al, out var alNode))
+                        {
+                            targetNode = alNode;
+                            break;
+                        }
+                    }
+                }
+                if (targetNode is null) continue;
+
+                var basePose = bonePoses[b];
+                var srcRestQ = ToGltfQuaternion(basePose.Rotation);
+                var srcRestQInv = Quaternion.Inverse(srcRestQ);
+                var tgtRestQ = targetNode.LocalTransform.Rotation;
+                var tgtWorldRest = GetNodeWorldRotation(targetNode);
+                var qAlign = Quaternion.Normalize(Quaternion.Inverse(tgtWorldRest) * srcWorldRest[b]);
+                var qAlignInv = Quaternion.Inverse(qAlign);
+
+                var rotCurve = track.KeyQuat.Length > 0 ? targetNode.UseRotation(clipName) : null;
+                bool isPelvis = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase);
+                var posCurve = (isPelvis && track.KeyPos.Length > 0) ? targetNode.UseTranslation(clipName) : null;
+                var srcPelvisRestPos = (Vector3)Gltf.SwapYZ(basePose.Translation * UnitScale);
+                var tgtPelvisRestPos = targetNode.LocalTransform.Translation;
+
+                // Optional parallel mirror curves (Hello Neighbor arm chains)
+                var mirrorTargets = new List<(NodeBuilder Node, Quaternion TgtRest, SharpGLTF.Animations.CurveBuilder<Quaternion> Curve, Quaternion? Prev)>();
+                if (isBody && rotCurve is not null && parallelMirrors.TryGetValue(bName, out var mNames))
+                {
+                    foreach (var mn in mNames)
+                    {
+                        if (sharedBones.TryGetValue(mn, out var mNode))
+                        {
+                            mirrorTargets.Add((mNode, mNode.LocalTransform.Rotation, mNode.UseRotation(clipName), null));
+                        }
+                    }
+                }
+
+                Quaternion? prevQ = null;
+                for (int f = 0; f < numFrames; f += step)
+                {
+                    float tSec = f / fps;
+                    if (tSec > maxIdleDur + 0.001f) break;
+
+                    var q = basePose.Rotation;
+                    var p = basePose.Translation;
+                    var s = basePose.Scale3D;
+                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                    if (rotCurve is not null)
+                    {
+                        var gq = ToGltfQuaternion(q);
+                        Quaternion outQ;
+                        if (isFace)
+                        {
+                            // Safe world-aligned delta retargeting (zero shredding on stylized faces!)
+                            var qDelta = ClampQuaternionAngle(Quaternion.Normalize(srcRestQInv * gq), 40f * MathF.PI / 180f);
+                            var alignedDelta = Quaternion.Normalize(qAlign * qDelta * qAlignInv);
+                            outQ = Quaternion.Normalize(tgtRestQ * alignedDelta);
+                        }
+                        else
+                        {
+                            outQ = gq;
+                        }
+
+                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, outQ) < 0f)
+                            outQ = new Quaternion(-outQ.X, -outQ.Y, -outQ.Z, -outQ.W);
+                        prevQ = outQ;
+                        rotCurve.SetPoint(tSec, outQ);
+
+                        for (int mi = 0; mi < mirrorTargets.Count; mi++)
+                        {
+                            var mt = mirrorTargets[mi];
+                            var qDelta = Quaternion.Normalize(srcRestQInv * gq);
+                            var mOut = Quaternion.Normalize(mt.TgtRest * qDelta);
+                            if (mt.Prev.HasValue && Quaternion.Dot(mt.Prev.Value, mOut) < 0f)
+                                mOut = new Quaternion(-mOut.X, -mOut.Y, -mOut.Z, -mOut.W);
+                            mt.Curve.SetPoint(tSec, mOut);
+                            mirrorTargets[mi] = (mt.Node, mt.TgtRest, mt.Curve, mOut);
+                        }
+                    }
+
+                    if (posCurve is not null)
+                    {
+                        var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
+                        if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                        {
+                            var delta = (gp - srcPelvisRestPos) * hipScale;
+                            posCurve.SetPoint(tSec, tgtPelvisRestPos + delta);
+                        }
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Never fail skin mesh export if an optional lobby idle montage cannot be decoded
+        }
     }
 
     private static void CollectSocketsFromSkeletalMesh(
@@ -3296,8 +3672,8 @@ public static class Program
                             && sampled.G > sampled.R * 1.35f
                             && sampled.G > sampled.B * 1.35f)
                         {
-                            float pu = (localU - gcx) / MathF.Max(gw * 1.35f, 0.05f) + 0.5f;
-                            float pv = (localV - gcy) / MathF.Max(gh * 1.35f, 0.05f) + 0.5f;
+                            float pu = (localU - gcx) / MathF.Max(gw * 1.12f, 0.05f) + 0.5f;
+                            float pv = (localV - gcy) / MathF.Max(gh * 1.12f, 0.05f) + 0.5f;
                             var pCol = SampleBilinear(chromaPupil, Math.Clamp(pu, 0f, 1f), Math.Clamp(pv, 0f, 1f));
                             sampled = new Rgba32(pCol.R, pCol.G, pCol.B, sampled.A);
                         }
@@ -3310,13 +3686,13 @@ public static class Program
             if (eyeImg is not null)
             {
                 int eyeN = DetectFlipbookGridSize(eyeImg, 3);
-                float eyeOffX = GetS("FB_EyeUVOffsetX", 0.17f);
+                float eyeOffX = MathF.Max(GetS("FB_EyeUVOffsetX", 0.17f), 0.185f);
                 float eyeOffY = GetS("FB_EyeUVOffsetY", 0.03f);
                 float eyeS = MathF.Max(0.25f, GetS("FB_EyeUVScale", 0.90f));
                 float eyeSX = MathF.Max(0.25f, GetS("FB_EyeUVScaleX", 1.0f));
                 float eyeSY = MathF.Max(0.25f, GetS("FB_EyeUVScaleY", 1.0f));
-                float spanU = Math.Clamp(0.36f / (eyeS * eyeSX), 0.14f, 0.58f);
-                float spanV = Math.Clamp(0.36f / (eyeS * eyeSY), 0.14f, 0.58f);
+                float spanU = Math.Clamp(0.46f / (eyeS * eyeSX), 0.24f, 0.62f);
+                float spanV = Math.Clamp(0.50f / (eyeS * eyeSY), 0.26f, 0.64f);
                 StampCell(eyeImg, eyeN, 0.5f - eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: false, pupilImg);
                 StampCell(eyeImg, eyeN, 0.5f + eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: true, pupilImg);
             }
@@ -3324,15 +3700,15 @@ public static class Program
             if (browImg is not null)
             {
                 int browN = DetectFlipbookGridSize(browImg, 3);
-                float browOffX = GetS("FB_BrowUVOffsetX", 0.16f);
+                float browOffX = MathF.Max(GetS("FB_BrowUVOffsetX", 0.16f), 0.18f);
                 float browOffY = GetS("FB_BrowUVOffsetY", 0.03f);
                 float browS = MathF.Max(0.25f, GetS("FB_BrowUVScale", 0.90f));
                 float browSX = MathF.Max(0.25f, GetS("FB_BrowUVScaleX", 0.85f));
                 float browSY = MathF.Max(0.25f, GetS("FB_BrowUVScaleY", 0.85f));
-                float spanU = Math.Clamp(0.32f / (browS * browSX), 0.12f, 0.55f);
-                float spanV = Math.Clamp(0.32f / (browS * browSY), 0.12f, 0.55f);
-                StampCell(browImg, browN, 0.5f - browOffX, 0.5f - browOffY - 0.045f, spanU, spanV, mirrorX: false);
-                StampCell(browImg, browN, 0.5f + browOffX, 0.5f - browOffY - 0.045f, spanU, spanV, mirrorX: true);
+                float spanU = Math.Clamp(0.42f / (browS * browSX), 0.18f, 0.60f);
+                float spanV = Math.Clamp(0.36f / (browS * browSY), 0.16f, 0.55f);
+                StampCell(browImg, browN, 0.5f - browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: false);
+                StampCell(browImg, browN, 0.5f + browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: true);
             }
 
             // Determine if this material uses UDIM-shifted mouth UV1 (e.g. Charlie: head UV1.X in [-1,0] with FB_MouthUVOffsetX=1.0)
@@ -3347,8 +3723,8 @@ public static class Program
                 float mouthS = MathF.Max(0.25f, GetS("FB_MouthUVScale", eyeImg is not null ? 0.72f : 0.80f));
                 float mouthSX = MathF.Max(0.25f, GetS("FB_MouthUVScaleX", eyeImg is not null ? 0.77f : 1.0f));
                 float mouthSY = MathF.Max(0.25f, GetS("FB_MouthUVScaleY", eyeImg is not null ? 0.62f : 1.0f));
-                float spanU = Math.Clamp((eyeImg is not null ? 0.20f : 0.60f) / (mouthS * mouthSX), 0.14f, 0.82f);
-                float spanV = Math.Clamp((eyeImg is not null ? 0.14f : 0.52f) / (mouthS * mouthSY), 0.10f, 0.72f);
+                float spanU = Math.Clamp((eyeImg is not null ? 0.36f : 0.60f) / (mouthS * mouthSX), 0.28f, 0.82f);
+                float spanV = Math.Clamp((eyeImg is not null ? 0.20f : 0.52f) / (mouthS * mouthSY), 0.16f, 0.72f);
                 // For ToonFE skins without FB_EyeFlipbookTexture (Charlie/Vaggie), UV1 on the head maps directly to the lower face/mouth
                 float vCenter = eyeImg is not null ? (0.5f - mouthOffY) : (0.58f + mouthOffY);
                 StampCell(mouthImg, mouthN, 0.5f + mouthLocalOffX, Math.Clamp(vCenter, 0.15f, 0.85f), spanU, spanV, mirrorX: false);
@@ -4089,6 +4465,73 @@ public static class Program
 
             cursorTime = segStart + segLen;
             totalDuration = MathF.Max(totalDuration, cursorTime);
+        }
+
+        // Optional dedicated Facial / Face slot track (some emotes author expressions in a separate montage slot)
+        var facialSlotSeqs = animSet.Sequences
+            .Where(s => s.NumFrames > 0
+                && s.Tracks.Count > 0
+                && ((s.SlotName ?? "").Contains("Facial", StringComparison.OrdinalIgnoreCase)
+                    || (s.SlotName ?? "").Contains("Face", StringComparison.OrdinalIgnoreCase)))
+            .OrderBy(s => s.StartPos)
+            .ToList();
+        if (facialSlotSeqs.Count > 0)
+        {
+            float fCursor = 0f;
+            foreach (var fSeq in facialSlotSeqs)
+            {
+                float fps = fSeq.FramesPerSecond > 1.0f ? fSeq.FramesPerSecond : 30.0f;
+                int numFrames = Math.Max(1, fSeq.NumFrames);
+                float segStart = fSeq.StartPos > fCursor + 0.01f ? fSeq.StartPos : fCursor;
+                float availDur = MathF.Max(1f / fps, numFrames / fps);
+                float segLen = fSeq.AnimEndTime > 0.01f ? MathF.Min(fSeq.AnimEndTime, availDur) : availDur;
+                int step = fps > 45.0f ? 2 : 1;
+
+                int trackLimit = Math.Min(fSeq.Tracks.Count, boneCount);
+                for (int b = 0; b < trackLimit; b++)
+                {
+                    var node = boneNodes[b];
+                    if (node is null) continue;
+                    var bName = boneInfos[b].Name.Text;
+                    if (!IsFacialBoneName(bName)) continue;
+                    var track = fSeq.Tracks[b];
+                    if (!track.HasKeys()) continue;
+
+                    var basePose = bonePoses[b];
+                    var rotCurve = track.KeyQuat.Length > 0 ? node.UseRotation(clipName) : null;
+                    var posCurve = track.KeyPos.Length > 0 ? node.UseTranslation(clipName) : null;
+                    for (int f = 0; f < numFrames; f += step)
+                    {
+                        float localSec = f / fps;
+                        if (localSec > segLen + 0.001f) break;
+                        float timeSec = segStart + localSec;
+                        var q = basePose.Rotation;
+                        var p = basePose.Translation;
+                        var s = basePose.Scale3D;
+                        track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                        if (rotCurve is not null && timeSec > lastRotTime[b] + 0.0005f)
+                        {
+                            var gq = ToGltfQuaternion(q);
+                            if (prevRotQuat[b].HasValue && Quaternion.Dot(prevRotQuat[b]!.Value, gq) < 0f)
+                                gq = new Quaternion(-gq.X, -gq.Y, -gq.Z, -gq.W);
+                            prevRotQuat[b] = gq;
+                            lastRotTime[b] = timeSec;
+                            rotCurve.SetPoint(timeSec, gq);
+                        }
+                        if (posCurve is not null && timeSec > lastPosTime[b] + 0.0005f)
+                        {
+                            var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
+                            if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                            {
+                                lastPosTime[b] = timeSec;
+                                posCurve.SetPoint(timeSec, gp);
+                            }
+                        }
+                    }
+                }
+                fCursor = segStart + segLen;
+            }
         }
 
         // Attach tiny transparent skinned anchor bound to character bones so GLTFLoader creates real THREE.Bone nodes
@@ -6387,20 +6830,15 @@ public static class Program
 
     private static bool IsBlockedEmoteAnimBoneName(string boneName)
     {
+        // Facial bones are now preserved so Three.js retargeting can drive genuine facial
+        // expressions via safe world-aligned delta retargeting without shredding stylized skins!
+        // Only filter non-character camera / IK / physics helper bones.
         if (string.IsNullOrWhiteSpace(boneName)) return false;
         var lower = boneName.Trim().ToLowerInvariant();
-        return lower.StartsWith("l_lip") || lower.StartsWith("r_lip") || lower.StartsWith("c_lip")
-            || lower.StartsWith("l_brow") || lower.StartsWith("r_brow") || lower.StartsWith("c_brow")
-            || lower.StartsWith("l_eye") || lower.StartsWith("r_eye") || lower.StartsWith("c_eye")
-            || lower.StartsWith("l_cheek") || lower.StartsWith("r_cheek")
-            || lower.StartsWith("l_lid") || lower.StartsWith("r_lid")
-            || lower.StartsWith("l_nose") || lower.StartsWith("r_nose") || lower.StartsWith("c_nose")
-            || lower.StartsWith("l_mouth") || lower.StartsWith("r_mouth") || lower.StartsWith("c_mouth")
-            || lower.StartsWith("c_jaw") || lower.StartsWith("jaw")
-            || lower.StartsWith("tongue") || lower.StartsWith("teeth")
-            || lower.StartsWith("face") || lower.StartsWith("fac_") || lower.StartsWith("facial_")
-            || lower.Contains("_lip_") || lower.Contains("_brow_") || lower.Contains("_eyelid")
-            || lower.Contains("eyelash") || lower.Contains("pupil") || lower.Contains("cornea");
+        return lower.StartsWith("ik_")
+            || lower.StartsWith("camera")
+            || lower.StartsWith("vb_")
+            || lower.StartsWith("dyn_");
     }
 
     private static string SanitizeFileName(string name)

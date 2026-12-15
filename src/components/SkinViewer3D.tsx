@@ -44,6 +44,7 @@ import {
 import {
   inspectSkeleton,
   prepareSkinHierarchyForAnimation,
+  resetSkeletonToRestPose,
   type SkeletonInspection,
 } from '../three/retargeting';
 import {
@@ -621,6 +622,9 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         const mixer = new THREE.AnimationMixer(activeObject);
         const action = mixer.clipAction(loadedAsset.animations[0]);
         action.play();
+        if (idleRef.current) {
+          mixer.update(0);
+        }
         mixerRef.current = mixer;
         actionRef.current = action;
         if (loadedAsset.emoteMetadata) {
@@ -647,6 +651,22 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   }, [skin?.id, loadedAsset, wireframe, showSkeleton, hiddenMeshes, rendererNonce]);
 
   // Toggle platform pedestal / neon ring / ground grid visibility
+  useEffect(() => {
+    const anchor = modelAnchorRef.current;
+    if (!anchor || !mixerRef.current || !actionRef.current) return;
+    if (idleBreathing) {
+      actionRef.current.enabled = true;
+      actionRef.current.paused = false;
+      actionRef.current.play();
+      mixerRef.current.update(0);
+    } else {
+      actionRef.current.paused = true;
+      if (anchor.children[0]) {
+        resetSkeletonToRestPose(anchor.children[0]);
+      }
+    }
+  }, [idleBreathing]);
+
   useEffect(() => {
     if (pedestalRef.current) pedestalRef.current.visible = showPlatform;
     if (pedestalRingRef.current) pedestalRingRef.current.visible = showPlatform;

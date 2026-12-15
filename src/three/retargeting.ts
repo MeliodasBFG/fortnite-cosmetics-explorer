@@ -427,6 +427,86 @@ const UE_BODY_BONE_ALLOWLIST = new RegExp(
 const UE_BLOCKED_FACIAL_OR_DYN =
   /(?:_lip_|_brow_|_jaw|_eye|_lid_|_cheek_|_nose_|_mouth|_tongue|_teeth|faceattach|facial_|_ear_|_chin_|moustache|whisker|^dyn_|^deform_|^cloth_|^hair_|^skirt_|^cape|^camera)/i;
 
+function isFacialUeBone(nodeName: string): boolean {
+  const lower = nodeName.trim().toLowerCase();
+  if (!lower) return false;
+  return (
+    /^(l_|r_|c_)(lip|brow|eye|eyeball|cheek|lid|nose|mouth|jaw)/.test(lower) ||
+    /^(facial_|fac_|jaw$|tongue|teeth|upper_teeth|lower_teeth)/.test(lower) ||
+    /_(lip|brow|eyelid)_/.test(lower)
+  );
+}
+
+/**
+ * Bidirectional alias map bridging Classic Fortnite Face Rig, Emote Skeleton facial bones
+ * (`r_eyeball`, `r_lid_*`), and UE5 MetaHuman / 3Lateral `FACIAL_*` skins (e.g. Aria).
+ */
+const UE_FACIAL_BONE_ALIASES: Record<string, string[]> = {
+  c_jaw: ['facial_c_jaw', 'jaw'],
+  jaw: ['facial_c_jaw', 'c_jaw'],
+  facial_c_jaw: ['c_jaw', 'jaw'],
+  l_eye: ['facial_l_eye', 'l_eyeball'],
+  r_eye: ['facial_r_eye', 'r_eyeball'],
+  l_eyeball: ['l_eye', 'facial_l_eye'],
+  r_eyeball: ['r_eye', 'facial_r_eye'],
+  l_lid_upper_mid: ['l_eye_lid_upper_mid', 'facial_l_eyeliduppera'],
+  r_lid_upper_mid: ['r_eye_lid_upper_mid', 'facial_r_eyeliduppera'],
+  l_eye_lid_upper_mid: ['l_lid_upper_mid', 'facial_l_eyeliduppera'],
+  r_eye_lid_upper_mid: ['r_lid_upper_mid', 'facial_r_eyeliduppera'],
+  l_lid_lower_mid: ['l_eye_lid_lower_mid', 'facial_l_eyelidlowera'],
+  r_lid_lower_mid: ['r_eye_lid_lower_mid', 'facial_r_eyelidlowera'],
+  l_eye_lid_lower_mid: ['l_lid_lower_mid', 'facial_l_eyelidlowera'],
+  r_eye_lid_lower_mid: ['r_lid_lower_mid', 'facial_r_eyelidlowera'],
+  l_lip_corner: ['facial_l_lipcorner'],
+  r_lip_corner: ['facial_r_lipcorner'],
+  c_lip_upper_mid: ['facial_c_mouthupper'],
+  c_lip_lower_mid: ['facial_c_mouthlower', 'facial_c_lowerliprotation'],
+  l_brow_mid: ['facial_l_foreheadin', 'facial_l_browmid'],
+  r_brow_mid: ['facial_r_foreheadin', 'facial_r_browmid'],
+  l_brow_outer: ['facial_l_foreheadout', 'facial_l_browouter'],
+  r_brow_outer: ['facial_r_foreheadout', 'facial_r_browouter'],
+  l_cheek_inner: ['facial_l_cheekinner'],
+  r_cheek_inner: ['facial_r_cheekinner'],
+};
+
+function clampQuatAngle(q: THREE.Quaternion, maxRadians: number): THREE.Quaternion {
+  const out = q.clone().normalize();
+  if (out.w < 0) out.set(-out.x, -out.y, -out.z, -out.w);
+  const w = Math.max(-1, Math.min(1, out.w));
+  const halfAngle = Math.acos(w);
+  if (halfAngle * 2 <= maxRadians || halfAngle < 1e-5) return out;
+  const sinHalf = Math.sin(halfAngle);
+  if (sinHalf < 1e-5) return new THREE.Quaternion();
+  const targetHalf = maxRadians * 0.5;
+  const scale = Math.sin(targetHalf) / sinHalf;
+  return new THREE.Quaternion(
+    out.x * scale,
+    out.y * scale,
+    out.z * scale,
+    Math.cos(targetHalf)
+  ).normalize();
+}
+
+function getWorldRestQuaternion(
+  obj: THREE.Object3D,
+  restQuatMap: Map<string, THREE.Quaternion>
+): THREE.Quaternion {
+  const chain: THREE.Object3D[] = [];
+  let cur: THREE.Object3D | null = obj;
+  while (cur) {
+    chain.push(cur);
+    cur = cur.parent;
+  }
+  const acc = new THREE.Quaternion();
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const n = chain[i];
+    const key = n.name ? n.name.toLowerCase() : '';
+    const q = (key && restQuatMap.get(key)) || toValidQuaternion(n.userData?.__initialRestQuaternion, n.quaternion);
+    acc.multiply(q);
+  }
+  return acc.normalize();
+}
+
 function isAllowedUeAnimationBone(nodeName: string): boolean {
   const n = nodeName.trim();
   if (!n) return false;
@@ -732,11 +812,122 @@ export function retargetAnimationClip(
     const { nodeName, property } = parseTrackName(track.name);
     const lowerName = nodeName.toLowerCase();
 
-    // Direct 1-to-1 pass-through for UE-to-UE verified body & prop bones ONLY
+    // Direct 1-to-1 pass-through for UE-to-UE verified body & prop bones, PLUS safe world-aligned
+    // delta retargeting for facial bones (jaws, lips, eyes, eyelids, brows) when source rest pose is known.
     if (sameProfile && report.targetProfile === 'Unreal / UE Mannequin') {
       if (!isAllowedUeAnimationBone(nodeName)) {
-        // Strictly drop facial / dyn / cloth / camera bones to prevent 90-160 deg face shredding
-        // on stylized skins like Po (Kung Fu Panda), Maestra Tigresa, Tai Lung & Theodore Peterson!
+        // Safe world-aligned delta retargeting for facial bones (NEVER raw copy, NEVER without source rest pose!)
+        if (isFacialUeBone(nodeName) && sourceLookup.nodes.has(lowerName)) {
+          let faceTargetObj = targetNodesByLower.get(lowerName);
+          if (!faceTargetObj) {
+            const aliases = UE_FACIAL_BONE_ALIASES[lowerName];
+            if (aliases) {
+              for (const al of aliases) {
+                const candidate = targetNodesByLower.get(al);
+                if (candidate) {
+                  faceTargetObj = candidate;
+                  break;
+                }
+              }
+            }
+          }
+
+          if (faceTargetObj) {
+            const srcNode = sourceLookup.nodes.get(lowerName)!;
+            const srcRestQ = sourceLookup.restQuat.get(lowerName)!.clone();
+            const srcRestQInv = srcRestQ.clone().invert();
+            const tgtKey = faceTargetObj.name.toLowerCase();
+            const tgtRestQ = (
+              targetLookup.restQuat.get(tgtKey) ?? faceTargetObj.quaternion
+            ).clone();
+
+            const srcWorldRest = getWorldRestQuaternion(srcNode, sourceLookup.restQuat);
+            const tgtWorldRest = getWorldRestQuaternion(faceTargetObj, targetLookup.restQuat);
+            const qAlign = tgtWorldRest.clone().invert().multiply(srcWorldRest).normalize();
+            const qAlignInv = qAlign.clone().invert();
+
+            if (property === 'quaternion' && track instanceof THREE.QuaternionKeyframeTrack) {
+              const tName = `${faceTargetObj.name}.quaternion`;
+              if (!emittedTrackNames.has(tName)) {
+                const outValues = new Float32Array(track.values.length);
+                const qSample = new THREE.Quaternion();
+                const qDelta = new THREE.Quaternion();
+                const qAligned = new THREE.Quaternion();
+                const qOut = new THREE.Quaternion();
+                let maxDeltaAngle = 0;
+
+                for (let i = 0; i < track.values.length; i += 4) {
+                  qSample
+                    .set(track.values[i], track.values[i + 1], track.values[i + 2], track.values[i + 3])
+                    .normalize();
+                  qDelta.copy(srcRestQInv).multiply(qSample).normalize();
+                  if (qDelta.w < 0) qDelta.set(-qDelta.x, -qDelta.y, -qDelta.z, -qDelta.w);
+                  const ang = 2 * Math.acos(Math.max(-1, Math.min(1, qDelta.w)));
+                  if (ang > maxDeltaAngle) maxDeltaAngle = ang;
+
+                  const clamped = clampQuatAngle(qDelta, (42 * Math.PI) / 180);
+                  qAligned.copy(qAlign).multiply(clamped).multiply(qAlignInv).normalize();
+                  qOut.copy(tgtRestQ).multiply(qAligned).normalize();
+                  outValues[i] = qOut.x;
+                  outValues[i + 1] = qOut.y;
+                  outValues[i + 2] = qOut.z;
+                  outValues[i + 3] = qOut.w;
+                }
+
+                // Skip dead constant facial tracks (0 motion) to keep playback lean
+                if (maxDeltaAngle > 0.005) {
+                  emittedTrackNames.add(tName);
+                  newTracks.push(
+                    new THREE.QuaternionKeyframeTrack(
+                      tName,
+                      track.times.slice(),
+                      normalizeQuatArrayWithContinuity(outValues)
+                    )
+                  );
+                }
+              }
+            } else if (property === 'position' && track instanceof THREE.VectorKeyframeTrack) {
+              // Only apply facial position deltas when source & target facial rest frames are close (<60°),
+              // preventing stretching on stylized non-humanoid faces while preserving lip/brow smiles on human skins!
+              const restDiffDot = Math.abs(srcWorldRest.dot(tgtWorldRest));
+              if (restDiffDot >= Math.cos((60 * Math.PI) / 360)) {
+                const srcRestP = sourceLookup.restPos.get(lowerName);
+                const tgtRestP = targetLookup.restPos.get(tgtKey);
+                const tName = `${faceTargetObj.name}.position`;
+                if (srcRestP && tgtRestP && !emittedTrackNames.has(tName)) {
+                  const outValues = new Float32Array(track.values.length);
+                  const delta = new THREE.Vector3();
+                  const outPos = new THREE.Vector3();
+                  let maxDisp = 0;
+
+                  for (let i = 0; i < track.values.length; i += 3) {
+                    delta.set(
+                      track.values[i] - srcRestP.x,
+                      track.values[i + 1] - srcRestP.y,
+                      track.values[i + 2] - srcRestP.z
+                    );
+                    const len = delta.length();
+                    if (len > maxDisp) maxDisp = len;
+                    if (len > 0.018) {
+                      delta.multiplyScalar(0.018 / len);
+                    }
+                    delta.applyQuaternion(qAlign);
+                    outPos.copy(tgtRestP).add(delta);
+                    outValues[i] = outPos.x;
+                    outValues[i + 1] = outPos.y;
+                    outValues[i + 2] = outPos.z;
+                  }
+
+                  if (maxDisp > 0.0004) {
+                    emittedTrackNames.add(tName);
+                    newTracks.push(new THREE.VectorKeyframeTrack(tName, track.times.slice(), outValues));
+                  }
+                }
+              }
+            }
+          }
+        }
+        // Drop dyn / cloth / camera / unknown facial tracks without source rest pose
         continue;
       }
 
