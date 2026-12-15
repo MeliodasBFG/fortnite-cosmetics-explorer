@@ -20,6 +20,7 @@ node scripts/setup-cue4parse.mjs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "[2/5] Publishing self-contained win-x64 Cue4ParseBridge..." -ForegroundColor Cyan
+$env:CUE4PARSE_SKIP_NATIVE = "true"
 $pubDir = "src-tauri\cue4parse-bridge\publish-win-x64"
 if (Test-Path $pubDir) { Remove-Item -Recurse -Force $pubDir }
 dotnet publish src-tauri\cue4parse-bridge\Cue4ParseBridge.csproj `
@@ -27,6 +28,7 @@ dotnet publish src-tauri\cue4parse-bridge\Cue4ParseBridge.csproj `
     -p:PublishSingleFile=true `
     -p:IncludeNativeLibrariesForSelfExtract=true `
     -p:EnableCompressionInSingleFile=true `
+    -p:ErrorOnDuplicatePublishOutputFiles=false `
     -p:DebugType=None -p:DebugSymbols=false `
     -o $pubDir
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

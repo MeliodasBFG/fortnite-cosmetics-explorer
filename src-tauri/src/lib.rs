@@ -197,7 +197,7 @@ pub fn run() {
                         if app_updater::resolve_configured_repo(repo_opt.as_deref()).is_some() {
                             let info =
                                 app_updater::check_github_app_update(repo_opt.as_deref()).await;
-                            if info.update_available {
+                            if info.update_available || info.ci_building {
                                 let _ = updater_handle.emit("app-update-available", &info);
                             }
                         }

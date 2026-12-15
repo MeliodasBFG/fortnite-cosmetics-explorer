@@ -10,7 +10,9 @@ interface AppUpdateBannerProps {
   updateInfo: AppUpdateInfo | null;
   progress: AppUpdateProgressEvent | null;
   installing: boolean;
+  checking?: boolean;
   onInstall: () => void;
+  onRetryCheck?: () => void;
   onDismiss: () => void;
 }
 
@@ -18,12 +20,50 @@ export const AppUpdateBanner: React.FC<AppUpdateBannerProps> = ({
   updateInfo,
   progress,
   installing,
+  checking = false,
   onInstall,
+  onRetryCheck,
   onDismiss,
 }) => {
-  if (!updateInfo || !updateInfo.updateAvailable) return null;
+  if (!updateInfo || (!updateInfo.updateAvailable && !updateInfo.ciBuilding)) return null;
 
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
+
+  if (!updateInfo.updateAvailable && updateInfo.ciBuilding) {
+    return (
+      <div className="px-4 py-2 bg-gradient-to-r from-amber-950/90 via-slate-900/95 to-amber-950/85 border-b border-amber-400/40 shrink-0 z-30 shadow-lg">
+        <div className="flex items-center justify-between gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5 min-w-0 flex-1">
+            <Loader2 className="w-4 h-4 text-amber-300 animate-spin shrink-0" />
+            <div className="text-xs text-amber-100 truncate">
+              <strong className="text-white">Nuevo cambio detectado en GitHub:</strong>{' '}
+              {updateInfo.commitMessage || 'GitHub Actions está compilando la actualización...'}
+            </div>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            {onRetryCheck && (
+              <button
+                type="button"
+                onClick={onRetryCheck}
+                disabled={checking}
+                className="px-3 py-1 rounded-lg bg-amber-400/20 hover:bg-amber-400/30 border border-amber-400/50 text-amber-100 text-xs font-bold cursor-pointer disabled:opacity-60"
+              >
+                {checking ? 'Comprobando...' : 'Comprobar ahora'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onDismiss}
+              className="p-1 rounded-lg text-slate-300 hover:text-white hover:bg-slate-800/80 cursor-pointer"
+              title="Ocultar aviso"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="px-4 py-2.5 bg-gradient-to-r from-cyan-950/95 via-blue-950/95 to-violet-950/95 border-b border-cyan-400/40 shrink-0 z-30 shadow-lg">

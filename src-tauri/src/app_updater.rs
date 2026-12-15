@@ -335,6 +335,11 @@ pub fn parse_github_release_json(raw: &str, repo: &str) -> Result<AppUpdateManif
         });
 
     let short_sha = commit_sha.chars().take(7).collect();
+    let sha256 = body
+        .split(|c: char| !c.is_ascii_hexdigit())
+        .find(|tok| tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
 
     Ok(AppUpdateManifest {
         version,
@@ -343,7 +348,7 @@ pub fn parse_github_release_json(raw: &str, repo: &str) -> Result<AppUpdateManif
         commit_message,
         published_at,
         exe_url,
-        sha256: String::new(),
+        sha256,
         size_bytes,
         release_url,
     })
@@ -415,11 +420,12 @@ pub async fn check_github_app_update(repo_raw: Option<&str>) -> AppUpdateInfo {
         }
     };
 
-    // 1. Primary zero-rate-limit manifest: releases/download/latest/latest.json and releases/latest/download/latest.json
+    // 1. Primary zero-rate-limit manifest: prefer the rolling CI `latest` tag first so older
+    //    manual releases never shadow automated CI builds.
     let mut manifest: Option<AppUpdateManifest> = None;
     let manifest_urls = [
-        format!("https://github.com/{}/releases/latest/download/latest.json", repo),
         format!("https://github.com/{}/releases/download/latest/latest.json", repo),
+        format!("https://github.com/{}/releases/latest/download/latest.json", repo),
     ];
 
     for url in &manifest_urls {
@@ -461,9 +467,11 @@ pub async fn check_github_app_update(repo_raw: Option<&str>) -> AppUpdateInfo {
         }
     }
 
-    // 3. Optional lightweight check of latest branch commit to detect an in-progress GitHub Actions build
+    // 3. Optional lightweight check of latest branch commit & CI run state
     let mut latest_branch_sha: Option<String> = None;
     let mut latest_branch_msg: Option<String> = None;
+    let mut latest_run_active = false;
+    let mut latest_run_failed = false;
     if let Ok(short_client) = build_http_client(4) {
         let commits_url = format!("https://api.github.com/repos/{}/commits?per_page=1", repo);
         if let Ok(resp) = short_client
@@ -489,11 +497,39 @@ pub async fn check_github_app_update(repo_raw: Option<&str>) -> AppUpdateInfo {
                 }
             }
         }
+
+        let runs_url = format!("https://api.github.com/repos/{}/actions/runs?per_page=1", repo);
+        if let Ok(resp) = short_client
+            .get(&runs_url)
+            .header("Accept", "application/vnd.github+json")
+            .send()
+            .await
+        {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(first) = val
+                        .get("workflow_runs")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                    {
+                        let st = first.get("status").and_then(|s| s.as_str()).unwrap_or("");
+                        let conc = first.get("conclusion").and_then(|s| s.as_str()).unwrap_or("");
+                        latest_run_active = st == "in_progress" || st == "queued" || st == "waiting";
+                        latest_run_failed = st == "completed" && conc == "failure";
+                    }
+                }
+            }
+        }
     }
 
     let Some(m) = manifest else {
-        let ci_building = latest_branch_sha.is_some();
-        let status_message = if let Some(ref msg) = latest_branch_msg {
+        let ci_building = latest_run_active || (!latest_run_failed && latest_branch_sha.is_some());
+        let status_message = if latest_run_failed {
+            format!(
+                "La compilación automática en GitHub ({}) falló y aún no publicó el nuevo .exe en Releases.",
+                latest_branch_msg.as_deref().unwrap_or(&repo)
+            )
+        } else if let Some(ref msg) = latest_branch_msg {
             format!(
                 "Repositorio '{}' conectado (último cambio: \"{}\"). Aún no hay un ejecutable publicado en GitHub Releases (GitHub Actions puede estar compilándolo).",
                 repo, msg
@@ -529,13 +565,14 @@ pub async fn check_github_app_update(repo_raw: Option<&str>) -> AppUpdateInfo {
     let update_available =
         evaluate_manifest_update(&m, APP_VERSION, &current_commit, local_sha.as_deref());
 
-    let ci_building = !update_available
-        && latest_branch_sha
-            .as_deref()
-            .map(|bsha| {
-                !m.commit_sha.is_empty() && !bsha.eq_ignore_ascii_case(&m.commit_sha)
-            })
-            .unwrap_or(false);
+    let branch_differs = latest_branch_sha
+        .as_deref()
+        .map(|bsha| {
+            (m.commit_sha.is_empty() && !bsha.eq_ignore_ascii_case(&current_commit))
+                || (!m.commit_sha.is_empty() && !bsha.eq_ignore_ascii_case(&m.commit_sha))
+        })
+        .unwrap_or(false);
+    let ci_building = !update_available && (latest_run_active || (branch_differs && !latest_run_failed));
 
     let short_sha = if !m.short_sha.is_empty() {
         Some(m.short_sha.clone())

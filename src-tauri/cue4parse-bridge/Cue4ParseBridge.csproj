@@ -6,6 +6,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <AssemblyName>Cue4ParseBridge</AssemblyName>
     <DefaultItemExcludes>$(DefaultItemExcludes);vendor\**</DefaultItemExcludes>
+    <ErrorOnDuplicatePublishOutputFiles>false</ErrorOnDuplicatePublishOutputFiles>
   </PropertyGroup>
 
   <ItemGroup>

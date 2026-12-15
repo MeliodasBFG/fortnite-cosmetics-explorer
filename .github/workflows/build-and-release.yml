@@ -60,12 +60,15 @@ jobs:
         run: node scripts/setup-cue4parse.mjs
 
       - name: Publish self-contained win-x64 Cue4ParseBridge
+        env:
+          CUE4PARSE_SKIP_NATIVE: 'true'
         run: |
           dotnet publish src-tauri/cue4parse-bridge/Cue4ParseBridge.csproj `
             -c Release -r win-x64 --self-contained true `
             -p:PublishSingleFile=true `
             -p:IncludeNativeLibrariesForSelfExtract=true `
             -p:EnableCompressionInSingleFile=true `
+            -p:ErrorOnDuplicatePublishOutputFiles=false `
             -p:DebugType=None -p:DebugSymbols=false `
             -o src-tauri/cue4parse-bridge/publish-win-x64
 

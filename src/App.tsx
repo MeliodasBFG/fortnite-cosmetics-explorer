@@ -50,6 +50,7 @@ export function App() {
   const [appUpdateInfo, setAppUpdateInfo] = useState<AppUpdateInfo | null>(null);
   const [appUpdateProgress, setAppUpdateProgress] = useState<AppUpdateProgressEvent | null>(null);
   const [appUpdating, setAppUpdating] = useState(false);
+  const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [appUpdateDismissed, setAppUpdateDismissed] = useState(false);
 
   const pushToast = useCallback(
@@ -203,7 +204,20 @@ export function App() {
       }
     })();
 
+    const startupTimer = window.setTimeout(() => {
+      tauriApi
+        .checkAppGithubUpdate()
+        .then((info) => {
+          setAppUpdateInfo(info);
+          if (info.updateAvailable || info.ciBuilding) {
+            setAppUpdateDismissed(false);
+          }
+        })
+        .catch(() => {});
+    }, 1800);
+
     return () => {
+      window.clearTimeout(startupTimer);
       unlistenProgress?.();
       unlistenFinished?.();
       unlistenUpdate?.();
@@ -321,6 +335,29 @@ export function App() {
     );
   };
 
+  const handleCheckAppUpdate = async () => {
+    if (!isTauriRuntime() || checkingAppUpdate || appUpdating) return;
+    setCheckingAppUpdate(true);
+    try {
+      const info = await tauriApi.checkAppGithubUpdate();
+      setAppUpdateInfo(info);
+      setAppUpdateDismissed(false);
+      pushToast(
+        info.updateAvailable
+          ? '¡Actualización lista en GitHub!'
+          : info.ciBuilding
+            ? 'Compilación en curso en GitHub'
+            : 'Estado de actualización',
+        info.statusMessage,
+        info.updateAvailable ? 'success' : info.ciBuilding ? 'warning' : 'info'
+      );
+    } catch (err) {
+      pushToast('Error comprobando GitHub', String(err), 'error');
+    } finally {
+      setCheckingAppUpdate(false);
+    }
+  };
+
   const handleInstallAppUpdate = async () => {
     if (!isTauriRuntime() || appUpdating) return;
     setAppUpdating(true);
@@ -370,6 +407,11 @@ export function App() {
           scanProgress={scanProgress}
           onManualScan={() => handleStartScan(true)}
           onCancelScan={handleCancelScan}
+          appUpdateInfo={appUpdateInfo}
+          checkingAppUpdate={checkingAppUpdate}
+          appUpdating={appUpdating}
+          onCheckAppUpdate={handleCheckAppUpdate}
+          onInstallAppUpdate={handleInstallAppUpdate}
         />
 
         {!appUpdateDismissed && (
@@ -377,7 +419,9 @@ export function App() {
             updateInfo={appUpdateInfo}
             progress={appUpdateProgress}
             installing={appUpdating}
+            checking={checkingAppUpdate}
             onInstall={handleInstallAppUpdate}
+            onRetryCheck={handleCheckAppUpdate}
             onDismiss={() => setAppUpdateDismissed(true)}
           />
         )}

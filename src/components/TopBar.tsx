@@ -1,6 +1,20 @@
 import React from 'react';
-import { Search, RefreshCw, Square, WifiOff, CheckCircle2, Gamepad2 } from 'lucide-react';
-import type { DashboardStats, FortniteInstallation, ScanProgressEvent } from '../types/cosmetics';
+import {
+  Search,
+  RefreshCw,
+  Square,
+  WifiOff,
+  CheckCircle2,
+  Gamepad2,
+  DownloadCloud,
+  Loader2,
+} from 'lucide-react';
+import type {
+  AppUpdateInfo,
+  DashboardStats,
+  FortniteInstallation,
+  ScanProgressEvent,
+} from '../types/cosmetics';
 
 interface TopBarProps {
   globalSearch: string;
@@ -12,6 +26,11 @@ interface TopBarProps {
   scanProgress: ScanProgressEvent | null;
   onManualScan: () => void;
   onCancelScan: () => void;
+  appUpdateInfo?: AppUpdateInfo | null;
+  checkingAppUpdate?: boolean;
+  appUpdating?: boolean;
+  onCheckAppUpdate?: () => void;
+  onInstallAppUpdate?: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -24,6 +43,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   scanProgress,
   onManualScan,
   onCancelScan,
+  appUpdateInfo = null,
+  checkingAppUpdate = false,
+  appUpdating = false,
+  onCheckAppUpdate,
+  onInstallAppUpdate,
 }) => {
   const versionText =
     installation?.detected && installation.appVersion
@@ -84,6 +108,58 @@ export const TopBar: React.FC<TopBarProps> = ({
             </>
           )}
         </div>
+
+        {/* App Update (GitHub) quick button */}
+        {(onCheckAppUpdate || onInstallAppUpdate) && (
+          <button
+            type="button"
+            onClick={
+              appUpdateInfo?.updateAvailable && onInstallAppUpdate
+                ? onInstallAppUpdate
+                : onCheckAppUpdate
+            }
+            disabled={checkingAppUpdate || appUpdating}
+            title={
+              appUpdateInfo?.updateAvailable
+                ? `Descargar e instalar actualización desde GitHub (${appUpdateInfo.remoteShortCommit || appUpdateInfo.remoteVersion || 'nueva versión'})`
+                : appUpdateInfo?.ciBuilding
+                  ? 'GitHub Actions está compilando el último cambio — pulsa para comprobar si ya terminó'
+                  : 'Buscar actualizaciones de la aplicación en GitHub'
+            }
+            className={`flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer disabled:opacity-60 whitespace-nowrap ${
+              appUpdateInfo?.updateAvailable
+                ? 'bg-gradient-to-r from-emerald-400 to-cyan-400 hover:from-emerald-300 hover:to-cyan-300 border-emerald-300 text-slate-950 shadow-lg shadow-emerald-500/25'
+                : appUpdateInfo?.ciBuilding
+                  ? 'bg-amber-500/15 hover:bg-amber-500/25 border-amber-400/50 text-amber-200'
+                  : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 hover:border-cyan-400/60 text-slate-200 hover:text-white'
+            }`}
+          >
+            {checkingAppUpdate || appUpdating ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <DownloadCloud
+                className={`w-3.5 h-3.5 ${
+                  appUpdateInfo?.updateAvailable
+                    ? 'text-slate-950'
+                    : appUpdateInfo?.ciBuilding
+                      ? 'text-amber-300'
+                      : 'text-cyan-400'
+                }`}
+              />
+            )}
+            <span>
+              {appUpdating
+                ? 'Actualizando...'
+                : checkingAppUpdate
+                  ? 'Buscando...'
+                  : appUpdateInfo?.updateAvailable
+                    ? 'Actualizar app'
+                    : appUpdateInfo?.ciBuilding
+                      ? 'Compilando...'
+                      : 'Actualizar app'}
+            </span>
+          </button>
+        )}
 
         {/* Manual Scan / Cancel button */}
         {scanRunning ? (
