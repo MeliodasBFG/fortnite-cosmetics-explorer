@@ -6,6 +6,7 @@ use std::io::{Read, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter};
@@ -654,8 +655,171 @@ pub async fn check_github_app_update(repo_raw: Option<&str>) -> AppUpdateInfo {
     }
 }
 
+/// Strips Windows `\\?\` extended-length path prefix when present so PowerShell / Explorer
+/// receive a clean standard Win32 path.
+pub fn normalize_windows_path(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        stripped.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Escapes a string for safe embedding inside a PowerShell single-quoted literal `'...'`.
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Builds the UTF-8 (with BOM) PowerShell self-replacement helper script for Windows.
+/// Avoids `cmd.exe` + `timeout.exe` failures under `DETACHED_PROCESS`, handles spaces,
+/// accented Unicode paths, OneDrive sync locks, and Windows Defender scans with retries.
+pub fn build_windows_self_update_ps1(
+    pid: u32,
+    target_exe: &Path,
+    new_exe: &Path,
+    backup_exe: &Path,
+    expected_size: u64,
+    log_path: &Path,
+    relaunch: bool,
+) -> String {
+    let target = ps_single_quote(&normalize_windows_path(target_exe));
+    let newfile = ps_single_quote(&normalize_windows_path(new_exe));
+    let backup = ps_single_quote(&normalize_windows_path(backup_exe));
+    let workdir = ps_single_quote(
+        &target_exe
+            .parent()
+            .map(normalize_windows_path)
+            .unwrap_or_default(),
+    );
+    let logfile = ps_single_quote(&normalize_windows_path(log_path));
+    let relaunch_flag = if relaunch { "$true" } else { "$false" };
+
+    format!(
+        "\u{feff}$ErrorActionPreference = 'Stop'\r\n\
+$OldPid = {pid}\r\n\
+$Target = {target}\r\n\
+$NewFile = {newfile}\r\n\
+$Backup = {backup}\r\n\
+$WorkDir = {workdir}\r\n\
+$ExpectedSize = [int64]{expected_size}\r\n\
+$LogFile = {logfile}\r\n\
+$DoRelaunch = {relaunch_flag}\r\n\
+\r\n\
+function Write-Log([string]$Msg) {{\r\n\
+    try {{\r\n\
+        $dir = Split-Path -Parent $LogFile\r\n\
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {{ New-Item -ItemType Directory -Force -Path $dir | Out-Null }}\r\n\
+        $ts = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss.fff')\r\n\
+        Add-Content -LiteralPath $LogFile -Value \"[$ts] $Msg\" -Encoding UTF8\r\n\
+    }} catch {{}}\r\n\
+}}\r\n\
+\r\n\
+Write-Log \"Self-update started (PID=$OldPid, Target=$Target, ExpectedSize=$ExpectedSize)\"\r\n\
+\r\n\
+# 1. Wait up to 15s for the previous app process to exit cleanly\r\n\
+for ($i = 0; $i -lt 50; $i++) {{\r\n\
+    $proc = Get-Process -Id $OldPid -ErrorAction SilentlyContinue\r\n\
+    if (-not $proc) {{ break }}\r\n\
+    Start-Sleep -Milliseconds 300\r\n\
+}}\r\n\
+$still = Get-Process -Id $OldPid -ErrorAction SilentlyContinue\r\n\
+if ($still) {{\r\n\
+    Write-Log \"Process $OldPid still alive after 15s; forcing exit.\"\r\n\
+    try {{ Stop-Process -Id $OldPid -Force -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+    Start-Sleep -Milliseconds 600\r\n\
+}}\r\n\
+Start-Sleep -Milliseconds 350\r\n\
+\r\n\
+# 2. Retry atomic swap up to 30 times (handles OneDrive sync & Windows Defender AV locks)\r\n\
+$swapped = $false\r\n\
+$lastErr = ''\r\n\
+for ($attempt = 1; $attempt -le 30; $attempt++) {{\r\n\
+    try {{\r\n\
+        if (-not (Test-Path -LiteralPath $NewFile)) {{\r\n\
+            throw \"Downloaded update file missing: $NewFile\"\r\n\
+        }}\r\n\
+        if (Test-Path -LiteralPath $Backup) {{\r\n\
+            Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue\r\n\
+        }}\r\n\
+        if (Test-Path -LiteralPath $Target) {{\r\n\
+            Move-Item -LiteralPath $Target -Destination $Backup -Force\r\n\
+        }}\r\n\
+        try {{\r\n\
+            Move-Item -LiteralPath $NewFile -Destination $Target -Force\r\n\
+        }} catch {{\r\n\
+            # Roll back backup if moving new file failed so the user never loses the exe\r\n\
+            if ((Test-Path -LiteralPath $Backup) -and -not (Test-Path -LiteralPath $Target)) {{\r\n\
+                Move-Item -LiteralPath $Backup -Destination $Target -Force -ErrorAction SilentlyContinue\r\n\
+            }}\r\n\
+            throw\r\n\
+        }}\r\n\
+        $finalSize = (Get-Item -LiteralPath $Target).Length\r\n\
+        if ($ExpectedSize -gt 0 -and $finalSize -ne $ExpectedSize) {{\r\n\
+            throw \"Size mismatch after swap: got $finalSize, expected $ExpectedSize\"\r\n\
+        }}\r\n\
+        try {{ Unblock-File -LiteralPath $Target -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+        $swapped = $true\r\n\
+        Write-Log \"Atomic swap succeeded on attempt $attempt (size=$finalSize).\"\r\n\
+        break\r\n\
+    }} catch {{\r\n\
+        $lastErr = $_.Exception.Message\r\n\
+        Start-Sleep -Milliseconds 500\r\n\
+    }}\r\n\
+}}\r\n\
+\r\n\
+if (-not $swapped) {{\r\n\
+    Write-Log \"ERROR: Self-update failed after 30 attempts: $lastErr\"\r\n\
+    try {{ Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue }} catch {{}}\r\n\
+    exit 1\r\n\
+}}\r\n\
+\r\n\
+# 3. Relaunch updated executable cleanly\r\n\
+if ($DoRelaunch) {{\r\n\
+    try {{\r\n\
+        if ($WorkDir -and (Test-Path -LiteralPath $WorkDir)) {{\r\n\
+            Start-Process -FilePath $Target -WorkingDirectory $WorkDir\r\n\
+        }} else {{\r\n\
+            Start-Process -FilePath $Target\r\n\
+        }}\r\n\
+        Write-Log \"Relaunched $Target successfully.\"\r\n\
+    }} catch {{\r\n\
+        Write-Log (\"ERROR relaunching \" + $Target + \": \" + $_.Exception.Message)\r\n\
+    }}\r\n\
+}}\r\n\
+\r\n\
+# 4. Clean up backup & self script\r\n\
+for ($c = 0; $c -lt 6; $c++) {{\r\n\
+    if (-not (Test-Path -LiteralPath $Backup)) {{ break }}\r\n\
+    Start-Sleep -Milliseconds 500\r\n\
+    Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue\r\n\
+}}\r\n\
+Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\r\n"
+    )
+}
+
+/// Removes leftover `<exe>.old` or `<exe>.new` files from completed or interrupted updates.
+pub fn cleanup_stale_update_artifacts() {
+    let Ok(current_exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(parent_dir) = current_exe.parent() else {
+        return;
+    };
+    let exe_name = current_exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("FortniteCosmeticsExplorer.exe");
+    for suffix in [".old", ".new"] {
+        let candidate = parent_dir.join(format!("{}{}", exe_name, suffix));
+        if candidate.is_file() {
+            let _ = fs::remove_file(candidate);
+        }
+    }
+}
+
 /// Downloads the updated portable `.exe` from GitHub, verifies its PE header and SHA-256 hash,
-/// spawns an atomic Windows self-replacement helper, and restarts the application cleanly.
+/// spawns an atomic Windows PowerShell self-replacement helper, and restarts the application cleanly.
 pub async fn download_and_apply_github_update(
     app: AppHandle,
     repo_raw: Option<&str>,
@@ -828,7 +992,7 @@ pub async fn download_and_apply_github_update(
         }
     }
 
-    // Spawn atomic Windows replacement & relaunch trampoline script
+    // Spawn atomic Windows PowerShell replacement & relaunch trampoline script
     #[cfg(windows)]
     {
         let pid = std::process::id();
@@ -839,42 +1003,21 @@ pub async fn download_and_apply_github_update(
                 .and_then(|s| s.to_str())
                 .unwrap_or("FortniteCosmeticsExplorer.exe")
         ));
-        let script_path = std::env::temp_dir().join(format!("fce_self_update_{}.cmd", pid));
-        let script = format!(
-            "@echo off\r\n\
-             setlocal\r\n\
-             set \"PID={pid}\"\r\n\
-             set \"TARGET={target}\"\r\n\
-             set \"NEWFILE={newfile}\"\r\n\
-             set \"BACKUP={backup}\"\r\n\
-             set /a TRIES=0\r\n\
-             :waitloop\r\n\
-             tasklist /FI \"PID eq %PID%\" 2>NUL | find /I \"%PID%\" >NUL\r\n\
-             if not errorlevel 1 (\r\n\
-               set /a TRIES+=1\r\n\
-               if %TRIES% GEQ 25 goto apply\r\n\
-               timeout /t 1 /nobreak >NUL\r\n\
-               goto waitloop\r\n\
-             )\r\n\
-             :apply\r\n\
-             if exist \"%BACKUP%\" del /f /q \"%BACKUP%\" >NUL 2>&1\r\n\
-             move /Y \"%TARGET%\" \"%BACKUP%\" >NUL 2>&1\r\n\
-             move /Y \"%NEWFILE%\" \"%TARGET%\" >NUL 2>&1\r\n\
-             if errorlevel 1 (\r\n\
-               if exist \"%BACKUP%\" move /Y \"%BACKUP%\" \"%TARGET%\" >NUL 2>&1\r\n\
-               del /f /q \"%~f0\" >NUL 2>&1\r\n\
-               exit /b 1\r\n\
-             )\r\n\
-             start \"\" \"%TARGET%\"\r\n\
-             timeout /t 3 /nobreak >NUL\r\n\
-             del /f /q \"%BACKUP%\" >NUL 2>&1\r\n\
-             del /f /q \"%~f0\" >NUL 2>&1\r\n",
-            pid = pid,
-            target = current_exe.to_string_lossy(),
-            newfile = new_exe_path.to_string_lossy(),
-            backup = backup_path.to_string_lossy(),
+        let log_path = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("FortniteCosmeticsExplorer")
+            .join("self_update.log");
+        let script_path = std::env::temp_dir().join(format!("fce_self_update_{}.ps1", pid));
+        let script = build_windows_self_update_ps1(
+            pid,
+            &current_exe,
+            &new_exe_path,
+            &backup_path,
+            downloaded,
+            &log_path,
+            true,
         );
-        fs::write(&script_path, script)
+        fs::write(&script_path, script.as_bytes())
             .map_err(|e| format!("No se pudo preparar el script de actualización: {}", e))?;
 
         let _ = app.emit(
@@ -888,11 +1031,31 @@ pub async fn download_and_apply_github_update(
             },
         );
 
+        // IMPORTANT: Never combine CREATE_NO_WINDOW with DETACHED_PROCESS (mutually exclusive in Win32).
+        // Use CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP + Stdio::null() so PowerShell runs cleanly
+        // after our app exits without inheriting any file/console handles.
         const CREATE_NO_WINDOW: u32 = 0x08000000;
-        const DETACHED_PROCESS: u32 = 0x00000008;
-        std::process::Command::new("cmd.exe")
-            .args(["/C", &script_path.to_string_lossy()])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        std::process::Command::new(ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &normalize_windows_path(&script_path),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("No se pudo lanzar el actualizador: {}", e))?;
 
@@ -1018,5 +1181,80 @@ mod tests {
         assert_eq!(parsed.short_sha, "abcdef1");
         assert_eq!(parsed.commit_message, "Nuevos bailes y mejoras del visor");
         assert_eq!(parsed.size_bytes, 65_000_000);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_powershell_self_update_replaces_exe_in_spaced_unicode_folder() {
+        let unique = format!(
+            "fce_updater_test_{}_{}",
+            std::process::id(),
+            Utc::now().timestamp_millis()
+        );
+        // Path intentionally contains spaces + Spanish accented chars (mirrors OneDrive/Documentos paths)
+        let dir = std::env::temp_dir()
+            .join(unique)
+            .join("server joaka mods versión año");
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("FortniteCosmeticsExplorer.exe");
+        let newfile = dir.join("FortniteCosmeticsExplorer.exe.new");
+        let backup = dir.join("FortniteCosmeticsExplorer.exe.old");
+        let logfile = dir.join("self_update.log");
+        let script_path = dir.join("fce_test_update.ps1");
+
+        let old_bytes = b"MZ_OLD_VERSION_PAYLOAD_12345";
+        let new_bytes = b"MZ_NEW_VERSION_PAYLOAD_67890_UPDATED_OK";
+        fs::write(&target, old_bytes).unwrap();
+        fs::write(&newfile, new_bytes).unwrap();
+
+        // Use a non-existent PID so the script swaps immediately without killing the test runner
+        let script = build_windows_self_update_ps1(
+            999_999,
+            &target,
+            &newfile,
+            &backup,
+            new_bytes.len() as u64,
+            &logfile,
+            false,
+        );
+        fs::write(&script_path, script.as_bytes()).unwrap();
+
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        let ps_exe = std::env::var_os("SystemRoot")
+            .map(|r| PathBuf::from(r).join(r"System32\WindowsPowerShell\v1.0\powershell.exe"))
+            .filter(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("powershell.exe"));
+
+        let status = std::process::Command::new(ps_exe)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &normalize_windows_path(&script_path),
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP)
+            .status()
+            .expect("PowerShell self-update script must run cleanly");
+
+        assert!(
+            status.success(),
+            "PowerShell self-updater failed; log: {:?}",
+            fs::read_to_string(&logfile)
+        );
+        assert_eq!(fs::read(&target).unwrap(), new_bytes);
+        assert!(!newfile.exists(), ".new file must be moved into target");
+        assert!(!backup.exists(), ".old backup must be cleaned up");
+        assert!(!script_path.exists(), "self-update .ps1 must self-delete");
+
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 }

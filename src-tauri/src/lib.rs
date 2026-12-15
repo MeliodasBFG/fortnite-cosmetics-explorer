@@ -28,6 +28,7 @@ use tauri::Emitter;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    app_updater::cleanup_stale_update_artifacts();
     let env_config = PipelineEnvConfig::from_env();
     let logger = PipelineLogger::new(env_config.log_level, env_config.log_file.clone());
     let db_path = env_config.db_path.clone();
