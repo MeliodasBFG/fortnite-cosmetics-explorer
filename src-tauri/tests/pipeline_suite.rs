@@ -769,6 +769,7 @@ fn test_game_inventory_sole_source_and_external_enrichment() {
             set_backend: None,
             mesh_asset_path: Some("/Game/Characters/Player/Male/Meshes/SK_GameHero_001".to_string()),
             has_mesh_asset: true,
+            icon_path: None,
         },
         GameCosmeticAssetRecord {
             id: "CID_NoExternalMetadata_002".to_string(),
@@ -782,6 +783,7 @@ fn test_game_inventory_sole_source_and_external_enrichment() {
             set_backend: None,
             mesh_asset_path: Some("/Game/Characters/Player/Meshes/SK_Unenriched_002".to_string()),
             has_mesh_asset: true,
+            icon_path: None,
         },
         GameCosmeticAssetRecord {
             id: "SPID_Sticker_003".to_string(),
@@ -795,6 +797,7 @@ fn test_game_inventory_sole_source_and_external_enrichment() {
             set_backend: None,
             mesh_asset_path: None,
             has_mesh_asset: false,
+            icon_path: None,
         },
     ]));
 
@@ -1188,6 +1191,7 @@ async fn test_watcher_debounce_24h_stability_degradation_and_exit_codes() {
                 set_backend: None,
                 mesh_asset_path: Some("/Game/Meshes/SK_Alpha".to_string()),
                 has_mesh_asset: true,
+                icon_path: None,
             },
             GameCosmeticAssetRecord {
                 id: "CID_NoAsset".to_string(),
@@ -1201,6 +1205,7 @@ async fn test_watcher_debounce_24h_stability_degradation_and_exit_codes() {
                 set_backend: None,
                 mesh_asset_path: None,
                 has_mesh_asset: false,
+                icon_path: None,
             },
         ]),
     );

@@ -55,6 +55,7 @@ fn type_display_fallback(type_value: &str) -> &'static str {
         "toy" => "Toy",
         "banner" => "Banner",
         "shoe" => "Kicks",
+        "sidekick" => "Compañero",
         _ => "Cosmetic",
     }
 }
@@ -67,7 +68,8 @@ fn humanize_cosmetic_id(id: &str) -> String {
         .trim_start_matches("SPID_")
         .trim_start_matches("Pickaxe_ID_")
         .trim_start_matches("Glider_ID_")
-        .trim_start_matches("Character_");
+        .trim_start_matches("Character_")
+        .trim_start_matches("Companion_");
     let words: Vec<&str> = stripped
         .split(['_', '-'])
         .filter(|s| !s.is_empty())
@@ -148,9 +150,9 @@ pub fn game_record_to_cosmetic(rec: &GameCosmeticAssetRecord) -> CosmeticItem {
         intro_chapter: None,
         intro_season: None,
         intro_text: None,
-        icon_url: None,
-        small_icon_url: None,
-        featured_url: None,
+        icon_url: rec.icon_path.clone(),
+        small_icon_url: rec.icon_path.clone(),
+        featured_url: rec.icon_path.clone(),
         lego_url: None,
         variants: vec![],
         showcase_video: None,

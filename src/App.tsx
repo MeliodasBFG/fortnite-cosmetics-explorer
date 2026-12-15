@@ -311,7 +311,7 @@ export function App() {
     if (item.typeValue === 'emote') {
       setStudioEmote(item);
     } else if (
-      ['backpack', 'pet', 'petcarrier', 'pickaxe', 'shoe', 'glider'].includes(item.typeValue)
+      ['backpack', 'pet', 'petcarrier', 'pickaxe', 'shoe', 'glider', 'sidekick'].includes(item.typeValue)
     ) {
       setStudioLockerItem(item);
     } else {

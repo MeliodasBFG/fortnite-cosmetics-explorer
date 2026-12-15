@@ -14,6 +14,7 @@ import {
   Hammer,
   Footprints,
   Wind,
+  PawPrint,
   Maximize2,
   Minimize2,
   EyeOff,
@@ -64,6 +65,7 @@ export interface StudioLockerSources {
   pickaxe?: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   shoe?: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   glider?: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
+  sidekick?: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   showPickaxe?: boolean;
   showGlider?: boolean;
 }
@@ -99,7 +101,7 @@ interface StudioViewer3DProps {
   emoteSource: StudioEmoteSource;
   lockerSources?: StudioLockerSources;
   pickaxeSwing?: StudioPickaxeSwingRequest | null;
-  preferredStandaloneSlot?: 'backpack' | 'pickaxe' | 'shoe' | 'glider' | null;
+  preferredStandaloneSlot?: 'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null;
   backdropTheme?: StudioBackdropTheme;
   isPlaying: boolean;
   loop: boolean;
@@ -148,7 +150,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   const standaloneSwingTimerRef = useRef<number>(0);
   const standalonePickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
   const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
-  const standaloneKindRef = useRef<'backpack' | 'pickaxe' | 'shoe' | 'glider' | null>(null);
+  const standaloneKindRef = useRef<'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null>(null);
   const skeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const actionRef = useRef<THREE.AnimationAction | null>(null);
@@ -529,13 +531,13 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
 
     // Standalone accessory showcase when NO Skin is loaded (e.g. viewing Pickaxe or Glider alone!)
     if (!activeRoot) {
-      const slotOrder: Array<'backpack' | 'pickaxe' | 'shoe' | 'glider'> = [];
+      const slotOrder: Array<'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick'> = [];
       if (preferredStandaloneSlot) slotOrder.push(preferredStandaloneSlot);
       if (lockerSources.showGlider !== false && lockerSources.glider) slotOrder.push('glider');
       if (lockerSources.showPickaxe !== false && lockerSources.pickaxe) slotOrder.push('pickaxe');
-      slotOrder.push('backpack', 'shoe', 'pickaxe', 'glider');
+      slotOrder.push('sidekick', 'backpack', 'shoe', 'pickaxe', 'glider');
 
-      let chosenSlot: 'backpack' | 'pickaxe' | 'shoe' | 'glider' | null = null;
+      let chosenSlot: 'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null = null;
       let chosenEntry: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null = null;
       for (const s of slotOrder) {
         if (s === 'glider' && lockerSources.showGlider === false) continue;
@@ -598,11 +600,12 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       pickaxeName: lockerSources.pickaxe?.cosmetic.name,
       shoe: lockerSources.shoe?.asset ?? null,
       glider: lockerSources.glider?.asset ?? null,
+      sidekick: lockerSources.sidekick?.asset ?? null,
       showPickaxe: lockerSources.showPickaxe !== false,
       showGlider: lockerSources.showGlider !== false,
     };
 
-    if (!input.backpack && !input.pickaxe && !input.shoe && !input.glider) return;
+    if (!input.backpack && !input.pickaxe && !input.shoe && !input.glider && !input.sidekick) return;
 
     mountedLockerRef.current = mountLockerItemsOnSkin(activeRoot, scene, input);
 
@@ -617,6 +620,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     lockerSources?.pickaxe?.asset,
     lockerSources?.shoe?.asset,
     lockerSources?.glider?.asset,
+    lockerSources?.sidekick?.asset,
     lockerSources?.showPickaxe,
     lockerSources?.showGlider,
     rendererNonce,
@@ -888,12 +892,19 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
               {(lockerSources?.backpack ||
                 lockerSources?.pickaxe ||
                 lockerSources?.shoe ||
-                lockerSources?.glider) && (
+                lockerSources?.glider ||
+                lockerSources?.sidekick) && (
                 <div className="flex items-center gap-1.5 flex-wrap pt-1">
                   {lockerSources?.backpack && (
                     <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-violet-500/20 border border-violet-400/40 text-[10px] text-violet-200">
                       <Backpack className="w-2.5 h-2.5" />
                       {lockerSources.backpack.cosmetic.name}
+                    </span>
+                  )}
+                  {lockerSources?.sidekick && (
+                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-pink-500/20 border border-pink-400/40 text-[10px] text-pink-200">
+                      <PawPrint className="w-2.5 h-2.5" />
+                      {lockerSources.sidekick.cosmetic.name}
                     </span>
                   )}
                   {lockerSources?.pickaxe && lockerSources.showPickaxe !== false && (

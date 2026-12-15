@@ -28,6 +28,7 @@ import {
   Palette,
   User,
   Music,
+  PawPrint,
 } from 'lucide-react';
 import type {
   CosmeticItem,
@@ -57,7 +58,7 @@ import {
   type StudioSkinSource,
 } from '../components/StudioViewer3D';
 
-type LockerAttachmentSlot = 'backpack' | 'pickaxe' | 'shoe' | 'glider';
+type LockerAttachmentSlot = 'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick';
 type StudioPickerTab = 'skin' | 'emote' | LockerAttachmentSlot;
 
 interface StudioLockerSlotState {
@@ -65,6 +66,7 @@ interface StudioLockerSlotState {
   pickaxe: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   shoe: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   glider: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
+  sidekick: { cosmetic: CosmeticItem; asset: Loaded3DAsset } | null;
   pending: Partial<Record<LockerAttachmentSlot, CosmeticItem>>;
 }
 
@@ -73,6 +75,7 @@ const EMPTY_LOCKER_STATE: StudioLockerSlotState = {
   pickaxe: null,
   shoe: null,
   glider: null,
+  sidekick: null,
   pending: {},
 };
 
@@ -347,7 +350,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             ? 'shoe'
             : t === 'glider'
               ? 'glider'
-              : null;
+              : t === 'sidekick'
+                ? 'sidekick'
+                : null;
     if (slotKey) {
       setActiveTab(slotKey);
       applyLockerItemToSlot('A', slotKey, incomingLockerItem);
@@ -473,7 +478,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       disposeLoaded3DAsset(snap.skinB);
       disposeLoaded3DAsset(snap.emoteA);
       disposeLoaded3DAsset(snap.emoteB);
-      (['backpack', 'pickaxe', 'shoe', 'glider'] as const).forEach((k) => {
+      (['backpack', 'pickaxe', 'shoe', 'glider', 'sidekick'] as const).forEach((k) => {
         disposeLoaded3DAsset(snap.lockerA[k]?.asset);
         disposeLoaded3DAsset(snap.lockerB[k]?.asset);
       });
@@ -655,7 +660,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           void triggerPickaxeSwing(pendSwing.slot);
         }
         // Auto-mount pending Locker Combo items once background CUE4Parse export completes
-        (['backpack', 'pickaxe', 'shoe', 'glider'] as LockerAttachmentSlot[]).forEach((slotKey) => {
+        (['backpack', 'pickaxe', 'shoe', 'glider', 'sidekick'] as LockerAttachmentSlot[]).forEach((slotKey) => {
           const pendA = lockerA.pending[slotKey];
           if (pendA?.id === evt.cosmeticId) {
             applyLockerItemToSlot('A', slotKey, pendA);
@@ -1130,6 +1135,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     pickaxe: lockerA.pickaxe,
     shoe: lockerA.shoe,
     glider: lockerA.glider,
+    sidekick: lockerA.sidekick,
     showPickaxe,
     showGlider,
   };
@@ -1138,6 +1144,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
     pickaxe: lockerB.pickaxe,
     shoe: lockerB.shoe,
     glider: lockerB.glider,
+    sidekick: lockerB.sidekick,
     showPickaxe,
     showGlider,
   };
@@ -1429,6 +1436,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     icon: Wind,
                     active: Boolean(activeLocker.glider || activeLocker.pending.glider),
                   },
+                  {
+                    id: 'sidekick',
+                    label: 'Compañero',
+                    icon: PawPrint,
+                    active: Boolean(activeLocker.sidekick || activeLocker.pending.sidekick),
+                  },
                   { id: 'emote', label: 'Baile', icon: Music, active: Boolean(activeEmote.cosmetic) },
                 ] as const
               ).map((tab) => {
@@ -1462,6 +1475,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               activeLocker.pickaxe ||
               activeLocker.shoe ||
               activeLocker.glider ||
+              activeLocker.sidekick ||
               Object.keys(activeLocker.pending).length > 0) && (
               <div className="flex flex-wrap gap-1 pt-1 border-t border-slate-800/80">
                 {(
@@ -1470,6 +1484,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                     { key: 'pickaxe', label: 'Pico', item: activeLocker.pickaxe?.cosmetic ?? activeLocker.pending.pickaxe, loading: Boolean(activeLocker.pending.pickaxe && !activeLocker.pickaxe) },
                     { key: 'shoe', label: 'Zapas', item: activeLocker.shoe?.cosmetic ?? activeLocker.pending.shoe, loading: Boolean(activeLocker.pending.shoe && !activeLocker.shoe) },
                     { key: 'glider', label: 'Ala', item: activeLocker.glider?.cosmetic ?? activeLocker.pending.glider, loading: Boolean(activeLocker.pending.glider && !activeLocker.glider) },
+                    { key: 'sidekick', label: 'Compañero', item: activeLocker.sidekick?.cosmetic ?? activeLocker.pending.sidekick, loading: Boolean(activeLocker.pending.sidekick && !activeLocker.sidekick) },
                   ] as const
                 )
                   .filter((x) => x.item)
@@ -1508,7 +1523,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       ? 'Pico 3D'
                       : activeTab === 'shoe'
                         ? 'Zapatillas / Calzado 3D'
-                        : 'Ala delta 3D'}
+                        : activeTab === 'sidekick'
+                          ? 'Compañero / Sidekick 3D'
+                          : 'Ala delta 3D'}
                 </h3>
                 {activeLocker[activeTab] && (
                   <button

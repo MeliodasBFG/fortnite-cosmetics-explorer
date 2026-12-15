@@ -56,7 +56,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
     item &&
       (item.typeValue === 'wrap' ||
         (item.modelability !== 'non_modelable' &&
-          ['outfit', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'glider', 'shoe', 'toy'].includes(
+          ['outfit', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'glider', 'shoe', 'toy', 'sidekick'].includes(
             item.typeValue
           )))
   );
@@ -307,7 +307,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                 </button>
               )}
 
-              {['outfit', 'emote', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'shoe', 'glider'].includes(
+              {['outfit', 'emote', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'shoe', 'glider', 'sidekick'].includes(
                 item.typeValue
               ) &&
                 onSendToStudio && (

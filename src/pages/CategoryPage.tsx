@@ -20,11 +20,13 @@ interface CategoryPageProps {
 
 const BACKPACK_SUBTABS = [
   { id: 'backpack', label: 'Todas las mochilas' },
-  { id: 'pet', label: 'Mascotas (3D + Audio)' },
+  { id: 'pet', label: 'Mascotas mochila (3D + Audio)' },
+  { id: 'sidekick', label: 'Compañeros / Sidekicks (3D + Audio)' },
 ];
 
 const ACCESSORY_SUBTABS = [
   { id: 'accessories', label: 'Todos los accesorios' },
+  { id: 'sidekick', label: 'Compañeros (Sidekicks)' },
   { id: 'glider', label: 'Ala deltas' },
   { id: 'wrap', label: 'Envoltorios' },
   { id: 'contrail', label: 'Estelas' },
@@ -50,7 +52,7 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
   const [query, setQuery] = useState('');
   const [seriesFilter, setSeriesFilter] = useState('all');
   const [subType, setSubType] = useState('accessories');
-  const [backpackSubType, setBackpackSubType] = useState<'backpack' | 'pet'>('backpack');
+  const [backpackSubType, setBackpackSubType] = useState<'backpack' | 'pet' | 'sidekick'>('backpack');
   const [sortBy, setSortBy] = useState<'relevance' | 'newest' | 'name_asc' | 'rarity'>('relevance');
   const [advFilters, setAdvFilters] = useState<AdvancedFilterState>(DEFAULT_ADVANCED_FILTERS);
   const [page, setPage] = useState(0);
@@ -238,7 +240,7 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
                   <span>Fondo</span>
                 </button>
               )}
-              {['pickaxe', 'backpack', 'pet', 'petcarrier', 'glider', 'shoe'].includes(item.typeValue) &&
+              {['pickaxe', 'backpack', 'pet', 'petcarrier', 'glider', 'shoe', 'sidekick'].includes(item.typeValue) &&
                 onSendToStudio && (
                   <button
                     onClick={(e) => {

@@ -38,6 +38,7 @@ using SharpGLTF.Scenes;
 using SharpGLTF.Schema2;
 using SixLabors.ImageSharp;
 using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
 
 namespace Cue4ParseBridge;
 
@@ -73,7 +74,8 @@ public sealed record CosmeticAssetDto(
     [property: JsonPropertyName("seriesBackend")] string? SeriesBackend,
     [property: JsonPropertyName("setBackend")] string? SetBackend,
     [property: JsonPropertyName("meshAssetPath")] string? MeshAssetPath,
-    [property: JsonPropertyName("hasMeshAsset")] bool HasMeshAsset
+    [property: JsonPropertyName("hasMeshAsset")] bool HasMeshAsset,
+    [property: JsonPropertyName("iconPath")] string? IconPath = null
 );
 
 public sealed record VariantOptionDto(
@@ -512,6 +514,9 @@ public static class Program
 
         var items = new List<CosmeticAssetDto>();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var iconsCacheDir = Path.Combine(GetAppDataRoot(), "cache", "icons");
+        var iconExportOpts = new ExportOptions(textureFormat: ETextureFormat.Png);
+        bool virtualPathsLoaded = false;
 
         foreach (var kv in provider.Files)
         {
@@ -532,19 +537,50 @@ public static class Program
 
             var objectPath = normalized[..^7];
             bool modelable = IsModelableType(typeValue);
+            string? displayName = null;
+            string? description = null;
+            string rarityValue = "common";
+            string? iconPath = null;
+
+            // Sidekicks / Companions (CosmeticCompanions plugin) are not yet listed by Fortnite-API BR,
+            // so read their native game ItemName, ItemDescription, Rarity, and 2D Icon directly from paks!
+            if (typeValue == "sidekick")
+            {
+                try
+                {
+                    if (!virtualPathsLoaded)
+                    {
+                        provider.LoadVirtualPaths();
+                        virtualPathsLoaded = true;
+                    }
+                    if (provider.TryLoadPackage(objectPath, out var compPkg))
+                    {
+                        var compObj = PickPrimaryExport(compPkg, id);
+                        if (compObj is not null)
+                        {
+                            displayName = ReadTextProperty(compObj, "ItemName");
+                            description = ReadTextProperty(compObj, "ItemDescription");
+                            rarityValue = ReadCosmeticRarity(compObj) ?? "epic";
+                            iconPath = TryExtractCosmeticIconPng(compObj, id, iconsCacheDir, iconExportOpts);
+                        }
+                    }
+                }
+                catch { }
+            }
 
             items.Add(new CosmeticAssetDto(
                 Id: id,
                 AssetPath: objectPath,
                 ClassName: className,
-                DisplayName: null,
-                Description: null,
+                DisplayName: displayName,
+                Description: description,
                 TypeValue: typeValue,
-                RarityValue: "common",
+                RarityValue: rarityValue,
                 SeriesBackend: null,
                 SetBackend: null,
                 MeshAssetPath: modelable ? objectPath : null,
-                HasMeshAsset: modelable
+                HasMeshAsset: modelable,
+                IconPath: iconPath
             ));
         }
 
@@ -557,6 +593,93 @@ public static class Program
             items
         });
         return 0;
+    }
+
+    private static string? ReadCosmeticRarity(UObject obj)
+    {
+        foreach (var p in obj.Properties)
+        {
+            if (p.Name.Text.Equals("Rarity", StringComparison.OrdinalIgnoreCase))
+            {
+                var raw = p.Tag?.GenericValue?.ToString() ?? "";
+                var idx = raw.LastIndexOf("::", StringComparison.Ordinal);
+                var val = (idx >= 0 ? raw[(idx + 2)..] : raw).Trim().ToLowerInvariant();
+                if (!string.IsNullOrEmpty(val)) return val;
+            }
+        }
+        return null;
+    }
+
+    private static string? TryExtractCosmeticIconPng(
+        UObject obj,
+        string id,
+        string iconsCacheDir,
+        ExportOptions opts)
+    {
+        try
+        {
+            var outPng = Path.Combine(iconsCacheDir, $"{SanitizeFileName(id)}_160.png");
+            if (File.Exists(outPng) && new FileInfo(outPng).Length > 128)
+            {
+                return "data:image/png;base64," + Convert.ToBase64String(File.ReadAllBytes(outPng));
+            }
+
+            UTexture? iconTex = null;
+            foreach (var prop in new[] { "LargePreviewImage", "SmallPreviewImage", "Icon", "LargeIcon" })
+            {
+                if (TryLoadReferencedObject<UTexture>(obj, prop, out var t) && t is not null)
+                {
+                    iconTex = t;
+                    break;
+                }
+            }
+            if (iconTex is null && obj.TryGetValue(out FInstancedStruct[] dataList, "DataList") && dataList is not null)
+            {
+                foreach (var inst in dataList)
+                {
+                    if (inst.NonConstStruct is not FStructFallback fb) continue;
+                    foreach (var prop in new[] { "LargeIcon", "Icon", "FeaturedImage", "PreviewImage" })
+                    {
+                        if (fb.TryGetValue(out FSoftObjectPath sp, prop) && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+                        {
+                            try
+                            {
+                                if (sp.TryLoad<UTexture>(out var loaded) && loaded is not null)
+                                {
+                                    iconTex = loaded;
+                                    break;
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                    if (iconTex is not null) break;
+                }
+            }
+            if (iconTex is null) return null;
+
+            var png = MaterialTextureConverter.Encode(new FMaterialTexture(iconTex), opts);
+            if (png is { Length: > 128 })
+            {
+                using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(png);
+                if (img.Width > 160 || img.Height > 160)
+                {
+                    img.Mutate(x => x.Resize(new ResizeOptions
+                    {
+                        Size = new Size(160, 160),
+                        Mode = ResizeMode.Max
+                    }));
+                }
+                using var ms = new MemoryStream();
+                img.SaveAsPng(ms);
+                var compactBytes = ms.ToArray();
+                Directory.CreateDirectory(iconsCacheDir);
+                File.WriteAllBytes(outPng, compactBytes);
+                return "data:image/png;base64," + Convert.ToBase64String(compactBytes);
+            }
+        }
+        catch { }
+        return null;
     }
 
     private static int HandleInspectVariants(BridgeRequest req)
@@ -636,6 +759,22 @@ public static class Program
             {
                 typeValue = "shoe";
                 className = "CosmeticShoesItemDefinition";
+                return true;
+            }
+            return false;
+        }
+
+        if (lower.Contains("/cosmeticcompanions/content/assets/items/")
+            && !lower.Contains("/junocosmeticcompanions/")
+            && !lower.Contains("/reactfx/")
+            && !lower.Contains("/questassets/")
+            && !lower.Contains("/cosmeticvarianttokens/"))
+        {
+            var fileName = Path.GetFileNameWithoutExtension(lower);
+            if (fileName.StartsWith("companion_"))
+            {
+                typeValue = "sidekick";
+                className = "CosmeticCompanionItemDefinition";
                 return true;
             }
             return false;
@@ -823,7 +962,7 @@ public static class Program
 
     private static bool IsModelableType(string typeValue)
     {
-        return typeValue is "outfit" or "backpack" or "pickaxe" or "glider" or "shoe" or "toy" or "emote" or "wrap";
+        return typeValue is "outfit" or "backpack" or "pickaxe" or "glider" or "shoe" or "toy" or "emote" or "wrap" or "sidekick";
     }
 
     private static Task<int> HandleExportGltfAsync(BridgeRequest req)
@@ -980,16 +1119,21 @@ public static class Program
             return Task.FromResult(0);
         }
 
-        // 2b. For Outfits (AthenaCharacterItemDefinition), resolve genuine Fortnite Lobby Idle montage
-        // (FrontendAnimMontageIdleOverride -> DefaultMontageLookupTable -> official Male/Female BR idle)
-        // so skins display their real Fortnite lobby stance & movement instead of a stiff T/A-pose!
+        // 2b. Resolve genuine Fortnite Lobby Idle animation:
+        // - Outfits: FrontendAnimMontageIdleOverride -> DefaultMontageLookupTable -> official Male/Female BR idle
+        // - Companions/Sidekicks: AnimTableAsset (ProxyTable RuntimeValues) -> Companion Idle/Lobby sequence
         UAnimationAsset? lobbyIdleAnim = null;
+        bool isCompanion = rootObj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
         if (rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase))
         {
             lobbyIdleAnim = ResolveSkinLobbyIdleAnimation(provider, rootObj);
         }
+        else if (isCompanion)
+        {
+            lobbyIdleAnim = ResolveCompanionIdleAnimation(rootObj);
+        }
 
-        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim);
+        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim, isCompanion);
         if (meshErr is not null)
         {
             WriteJson(new { ok = false, error = meshErr });
@@ -1035,7 +1179,8 @@ public static class Program
                 if (!norm.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                     continue;
                 if (norm.Contains("/Athena/Items/Cosmetics/", StringComparison.OrdinalIgnoreCase)
-                    || norm.Contains("/CosmeticShoes/Content/Assets/Items/Cosmetics/", StringComparison.OrdinalIgnoreCase))
+                    || norm.Contains("/CosmeticShoes/Content/Assets/Items/Cosmetics/", StringComparison.OrdinalIgnoreCase)
+                    || norm.Contains("/CosmeticCompanions/Content/Assets/Items/", StringComparison.OrdinalIgnoreCase))
                 {
                     matchedFile = norm;
                     break;
@@ -1821,7 +1966,9 @@ public static class Program
             || lower.Contains("_empty_")
             || lower.Contains("empty_mesh")
             || lower.Contains("emptyhead")
-            || lower.Contains("emptybody");
+            || lower.Contains("emptybody")
+            || lower.EndsWith("_invis")
+            || lower.Contains("_invis_");
     }
 
     private static string GetPartTypeKey(UObject partObj)
@@ -2280,7 +2427,8 @@ public static class Program
         List<ResolvedMeshPart> parts,
         VariantApplicationState variantState,
         string outputGlbPath,
-        UAnimationAsset? lobbyIdleAnim = null)
+        UAnimationAsset? lobbyIdleAnim = null,
+        bool isCompanionSkeleton = false)
     {
         var options = new ExportOptions(
             meshFormat: EMeshFormat.Gltf2,
@@ -2468,16 +2616,236 @@ public static class Program
                 : $"no mesh parts could be converted for '{cosmeticName}'";
         }
 
-        // Embed genuine Fortnite Lobby Idle animation clip directly on the skin's skeleton
+        // Embed genuine Fortnite Lobby Idle animation clip directly on the skin or companion skeleton
         // without altering bind/rest poses (so Studio dance retargeting still sees exact rest transforms).
         if (lobbyIdleAnim is not null && sharedBones.Count > 0)
         {
-            TryEmbedLobbyIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
+            if (isCompanionSkeleton)
+                TryEmbedCompanionIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
+            else
+                TryEmbedLobbyIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
         }
 
         var model = sceneBuilder.ToGltf2();
         model.SaveGLB(outputGlbPath);
         return null;
+    }
+
+    /// <summary>
+    /// Resolves a genuine idle/stand animation from a CosmeticCompanionItemDefinition's
+    /// `AnimTableAsset` (ProxyTable -> RuntimeValues) so standalone Sidekicks/Companions
+    /// animate naturally (breathing, wagging, looking around) instead of freezing in T-pose.
+    /// </summary>
+    private static UAnimationAsset? ResolveCompanionIdleAnimation(UObject companionObj)
+    {
+        UAnimationAsset? bestIdle = null;
+        int bestScore = -1;
+
+        void ConsiderAnim(UAnimationAsset? anim)
+        {
+            if (anim is null) return;
+            // Only sequences & montages can be sampled by ConvertAnimsResilient (skip BlendSpaces)
+            if (anim is not UAnimSequence && anim is not UAnimMontage) return;
+            var n = anim.Name.ToLowerInvariant();
+            if (n.Contains("_add") || n.Contains("additive") || n.Contains("hit")
+                || n.Contains("fall") || n.Contains("jump") || n.Contains("land")
+                || n.Contains("swim") || n.Contains("glide") || n.Contains("skydive")
+                || n.Contains("turn") || n.Contains("start") || n.Contains("stop")
+                || n.Contains("trans") || n.Contains("walk") || n.Contains("run")
+                || n.Contains("sprint") || n.Contains("jog") || n.Contains("dash"))
+                return;
+
+            int score = 0;
+            if ((n.Contains("frontend") || n.Contains("lobby")) && n.Contains("idle")) score = 120;
+            else if (n.Contains("idle_stand") || n.Contains("stand_idle") || n.Contains("idle_loop") || n.Contains("idle_01") || n.Contains("idle_base") || n.Contains("neutral_idle") || n.Contains("cor_idle")) score = 105;
+            else if (n.EndsWith("_idle") || n.EndsWith("_idle_m") || n.EndsWith("_idle_lp")) score = 95;
+            else if (n.Contains("idle") && !n.Contains("fidget") && !n.Contains("react") && !n.Contains("sleep") && !n.Contains("sit")) score = 85;
+            else if (n.Contains("idle")) score = 70;
+            else if (n.Contains("stand") || n.Contains("breath")) score = 45;
+            else if (n.Contains("sit")) score = 30;
+            else score = 10;
+
+            // Prefer neutral/relaxed/happy lobby idles over angry/scared/sad/react variants
+            if (n.Contains("neutral") || n.Contains("default") || n.Contains("relaxed") || n.Contains("happy") || n.Contains("normal"))
+                score += 20;
+            if (n.Contains("angry") || n.Contains("mad") || n.Contains("sad") || n.Contains("scared") || n.Contains("fear")
+                || n.Contains("hurt") || n.Contains("sleep") || n.Contains("tired") || n.Contains("crouch") || n.Contains("react"))
+                score -= 25;
+
+            if (anim is UAnimSequence) score += 5;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestIdle = anim;
+            }
+        }
+
+        void TryLoadAnimRef(string rawName, Func<UAnimationAsset?> loader)
+        {
+            var lp = rawName.ToLowerInvariant();
+            if (lp.Contains("_add") || lp.Contains("additive") || lp.Contains("blendspace") || lp.Contains("bs_"))
+                return;
+            if (lp.Contains("idle") || lp.Contains("lobby") || lp.Contains("frontend") || lp.Contains("stand") || bestScore < 40)
+            {
+                try { ConsiderAnim(loader()); } catch { }
+            }
+        }
+
+        void ScanValue(object? val, int depth)
+        {
+            if (val is null || depth > 16) return;
+
+            if (val is FSoftObjectPath sp && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+            {
+                TryLoadAnimRef(sp.AssetPathName.Text, () => sp.TryLoad<UAnimationAsset>(out var a) ? a : null);
+            }
+            else if (val is FPackageIndex pkg && !pkg.IsNull)
+            {
+                TryLoadAnimRef(pkg.Name, () => pkg.TryLoad<UAnimationAsset>(out var a) ? a : null);
+            }
+            else if (val is FScriptStruct st)
+            {
+                ScanValue(st.StructType, depth + 1);
+            }
+            else if (val is FInstancedStruct inst)
+            {
+                ScanValue(inst.NonConstStruct, depth + 1);
+            }
+            else if (val is FStructFallback fb)
+            {
+                ScanProps(fb.Properties, depth + 1);
+            }
+            else if (val is UScriptArray arr)
+            {
+                foreach (var elem in arr.Properties)
+                {
+                    ScanValue(elem.GenericValue, depth + 1);
+                }
+            }
+        }
+
+        void ScanProps(IReadOnlyList<FPropertyTag>? props, int depth)
+        {
+            if (props is null || depth > 16) return;
+            foreach (var p in props)
+            {
+                ScanValue(p.Tag?.GenericValue, depth + 1);
+            }
+        }
+
+        if (TryLoadReferencedObject<UObject>(companionObj, "AnimTableAsset", out var animTable) && animTable is not null)
+        {
+            ScanProps(animTable.Properties, 0);
+        }
+        if (bestIdle is null && TryLoadReferencedObject<UObject>(companionObj, "ReactionChooserProxy", out var reactTable) && reactTable is not null)
+        {
+            ScanProps(reactTable.Properties, 0);
+        }
+        return bestIdle;
+    }
+
+    private static void TryEmbedCompanionIdleAnimation(
+        UAnimationAsset idleAnim,
+        Dictionary<string, NodeBuilder> sharedBones,
+        string clipName)
+    {
+        try
+        {
+            var (animSet, _) = ConvertAnimsResilient(idleAnim);
+            if (animSet.Sequences.Count == 0) return;
+
+            var seq = animSet.Sequences
+                .Where(s => !s.IsAdditive && s.NumFrames > 0 && s.Tracks.Count > 0)
+                .OrderByDescending(s => s.NumFrames)
+                .FirstOrDefault()
+                ?? animSet.Sequences.FirstOrDefault(s => s.NumFrames > 0 && s.Tracks.Count > 0);
+            if (seq is null) return;
+
+            var refSkel = animSet.Skeleton.ReferenceSkeleton;
+            var boneInfos = refSkel.FinalRefBoneInfo;
+            var bonePoses = refSkel.FinalRefBonePose;
+            int boneCount = Math.Min(Math.Min(boneInfos.Length, bonePoses.Length), seq.Tracks.Count);
+            if (boneCount == 0) return;
+
+            var bonesCI = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
+            foreach (var kv in sharedBones)
+            {
+                bonesCI.TryAdd(kv.Key, kv.Value);
+            }
+
+            // Compute hip height ratio so companions stay accurately grounded on the pedestal
+            float hipScale = 1.0f;
+            for (int i = 0; i < boneCount; i++)
+            {
+                var bn = boneInfos[i].Name.Text;
+                if (bn.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
+                    || bn.Equals("hips", StringComparison.OrdinalIgnoreCase)
+                    || bn.Equals("cog", StringComparison.OrdinalIgnoreCase))
+                {
+                    var srcPos = (Vector3)Gltf.SwapYZ(bonePoses[i].Translation * UnitScale);
+                    if (srcPos.Y > 0.05f && bonesCI.TryGetValue(bn, out var tgtHip))
+                    {
+                        float tgtY = tgtHip.LocalTransform.Translation.Y;
+                        if (tgtY > 0.05f)
+                        {
+                            hipScale = Math.Clamp(tgtY / srcPos.Y, 0.45f, 1.85f);
+                        }
+                    }
+                    break;
+                }
+            }
+
+            float fps = seq.FramesPerSecond > 1.0f ? seq.FramesPerSecond : 30.0f;
+            int numFrames = Math.Max(1, seq.NumFrames);
+            float maxDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, 12.0f);
+            int step = Math.Max(1, (int)MathF.Round(fps / 15.0f));
+
+            for (int b = 0; b < boneCount; b++)
+            {
+                var track = seq.Tracks[b];
+                if (!track.HasKeys()) continue;
+                var bName = boneInfos[b].Name.Text;
+                if (IsBlockedEmoteAnimBoneName(bName)) continue;
+                if (!bonesCI.TryGetValue(bName, out var targetNode)) continue;
+
+                var basePose = bonePoses[b];
+                var rotCurve = track.KeyQuat.Length > 0 ? targetNode.UseRotation(clipName) : null;
+                bool allowPos = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
+                    || bName.Equals("hips", StringComparison.OrdinalIgnoreCase)
+                    || bName.Equals("cog", StringComparison.OrdinalIgnoreCase)
+                    || bName.Equals("root_jnt", StringComparison.OrdinalIgnoreCase);
+                var posCurve = (allowPos && track.KeyPos.Length > 0) ? targetNode.UseTranslation(clipName) : null;
+
+                Quaternion? prevQ = null;
+                for (int f = 0; f < numFrames; f += step)
+                {
+                    float tSec = f / fps;
+                    if (tSec > maxDur + 0.001f) break;
+
+                    var q = basePose.Rotation;
+                    var p = basePose.Translation;
+                    var s = basePose.Scale3D;
+                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                    if (rotCurve is not null)
+                    {
+                        var gq = ToGltfQuaternion(q);
+                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, gq) < 0f)
+                            gq = new Quaternion(-gq.X, -gq.Y, -gq.Z, -gq.W);
+                        prevQ = gq;
+                        rotCurve.SetPoint(tSec, gq);
+                    }
+                    if (posCurve is not null)
+                    {
+                        var gp = (Vector3)Gltf.SwapYZ(p * UnitScale) * hipScale;
+                        if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                            posCurve.SetPoint(tSec, gp);
+                    }
+                }
+            }
+        }
+        catch { }
     }
 
     /// <summary>

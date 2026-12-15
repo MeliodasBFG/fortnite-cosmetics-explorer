@@ -9,6 +9,7 @@ export interface LockerAttachmentsInput {
   pickaxeName?: string;
   shoe?: Loaded3DAsset | null;
   glider?: Loaded3DAsset | null;
+  sidekick?: Loaded3DAsset | null;
   showPickaxe?: boolean;
   showGlider?: boolean;
 }
@@ -19,6 +20,7 @@ export interface MountedLockerHandle {
     pickaxe: boolean;
     shoe: boolean;
     glider: boolean;
+    sidekick: boolean;
   };
   pickaxeObject: THREE.Object3D | null;
   pickaxeGeomInfo: PickaxeGeometryInfo | null;
@@ -128,6 +130,7 @@ export function mountLockerItemsOnSkin(
     pickaxe: false,
     shoe: false,
     glider: false,
+    sidekick: false,
   };
   let pickaxeObject: THREE.Object3D | null = null;
   let pickaxeGeomInfo: PickaxeGeometryInfo | null = null;
@@ -363,6 +366,52 @@ export function mountLockerItemsOnSkin(
     });
   }
 
+  // 5. Sidekick / Companion -> stands right beside the skin on the pedestal with its own real idle animation!
+  let sidekickMixer: THREE.AnimationMixer | null = null;
+  let lastSidekickElapsed = 0;
+  if (attachments.sidekick) {
+    const cloned = cloneSkinned(attachments.sidekick.scene);
+    enableShadowsAndNoCull(cloned);
+
+    const sBox = new THREE.Box3().setFromObject(cloned);
+    const sSize = new THREE.Vector3();
+    const sCenter = new THREE.Vector3();
+    sBox.getSize(sSize);
+    sBox.getCenter(sCenter);
+    const maxDim = Math.max(sSize.x, sSize.y, sSize.z);
+    let scale = 1.0;
+    if (maxDim > 0.001) {
+      // Keep companions naturally companion-sized next to a ~1.75m Fortnite character
+      if (maxDim > 1.15) scale = 0.85 / maxDim;
+      else if (maxDim < 0.25) scale = 0.55 / maxDim;
+    }
+    cloned.scale.multiplyScalar(scale);
+    cloned.position.set(-sCenter.x * scale, -sBox.min.y * scale, -sCenter.z * scale);
+
+    const sidekickPivot = new THREE.Group();
+    sidekickPivot.name = 'LockerSlot_Sidekick';
+    sidekickPivot.position.set(0.72, 0, 0.16);
+    sidekickPivot.rotation.set(0, -0.22, 0);
+    sidekickPivot.add(cloned);
+    sceneRoot.add(sidekickPivot);
+    mountedSlots.sidekick = true;
+
+    const idleClip = attachments.sidekick.animations?.[0];
+    if (idleClip) {
+      sidekickMixer = new THREE.AnimationMixer(cloned);
+      const act = sidekickMixer.clipAction(idleClip);
+      act.setLoop(THREE.LoopRepeat, Infinity);
+      act.play();
+      sidekickMixer.update(0);
+    }
+
+    const mixerRef = sidekickMixer;
+    addedCleanups.push(() => {
+      mixerRef?.stopAllAction();
+      sceneRoot.remove(sidekickPivot);
+    });
+  }
+
   return {
     mountedSlots,
     pickaxeObject,
@@ -371,6 +420,11 @@ export function mountLockerItemsOnSkin(
       if (gliderPivot) {
         gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;
         gliderPivot.rotation.z = Math.sin(elapsedSec * 1.1) * 0.045;
+      }
+      if (sidekickMixer) {
+        const dt = Math.max(0, Math.min(0.05, elapsedSec - lastSidekickElapsed));
+        lastSidekickElapsed = elapsedSec;
+        if (dt > 0) sidekickMixer.update(dt);
       }
     },
     cleanup: () => {

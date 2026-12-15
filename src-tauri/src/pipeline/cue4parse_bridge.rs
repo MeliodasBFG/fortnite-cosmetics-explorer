@@ -62,6 +62,8 @@ pub struct GameCosmeticAssetRecord {
     pub mesh_asset_path: Option<String>,
     #[serde(default)]
     pub has_mesh_asset: bool,
+    #[serde(default)]
+    pub icon_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

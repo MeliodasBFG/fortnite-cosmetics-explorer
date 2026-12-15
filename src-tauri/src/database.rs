@@ -2792,6 +2792,29 @@ impl Database {
             [],
         );
 
+        // One-time inventory-epoch trigger so existing installs automatically re-enumerate
+        // once to discover newly supported CosmeticCompanions (Sidekicks / Mascotas acompañantes).
+        const TARGET_INVENTORY_EPOCH: &str = "v2_sidekicks";
+        let current_inv_epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM pipeline_state WHERE key = 'inventory_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if current_inv_epoch.as_deref() != Some(TARGET_INVENTORY_EPOCH) {
+            let _ = conn.execute(
+                "DELETE FROM pipeline_state WHERE key IN ('last_enumerated_build', 'resolved_build', 'resolved_fingerprint')",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO pipeline_state (key, value, updated_at)
+                 VALUES ('inventory_epoch', ?1, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                [TARGET_INVENTORY_EPOCH],
+            );
+        }
+
         // One-time export-epoch cache refresh (v6: genuine Fortnite Lobby Idle embedded on skins,
         // refined 2D flipbook face proportions for Alastor, and facial animation tracks on emotes)
         const TARGET_EXPORT_EPOCH: &str = "v6";
@@ -2900,6 +2923,7 @@ impl Database {
             "glider" => "Alas delta",
             "wrap" => "Envoltorios",
             "shoe" => "Zapatillas",
+            "sidekick" => "Compañeros (Sidekicks)",
             "music" => "Música de sala",
             "contrail" => "Estelas",
             "toy" => "Juguetes",
