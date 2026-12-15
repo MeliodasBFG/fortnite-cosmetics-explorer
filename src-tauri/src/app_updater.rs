@@ -17,6 +17,7 @@ pub const SETTING_GITHUB_UPDATE_REPO: &str = "github_update_repo";
 /// by GitHub Actions (`FN_GITHUB_REPO=${{ github.repository }}`) or local release scripts.
 pub const BUILD_DEFAULT_GITHUB_REPO: &str = env!("FN_GITHUB_REPO");
 pub const APP_BUILD_COMMIT: &str = env!("FN_BUILD_COMMIT");
+/// Semantic crate version embedded into the portable binary for GitHub self-update checks.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
