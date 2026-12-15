@@ -2808,7 +2808,7 @@ impl Database {
                     OR (asset_kind = 'emote_animation'
                         AND resource_source = 'game_extracted'
                         AND file_path NOT IN (
-                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv2%'
+                            SELECT gltf_path FROM model_cache WHERE asset_path LIKE '%#fxv3%'
                         ))",
                 [],
             )

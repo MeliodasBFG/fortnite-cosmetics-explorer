@@ -2608,19 +2608,34 @@ public static class Program
                 var resolvedPbr = session.ResolveMaterial(mat, options.MaterialDepth);
                 materialFormat.Apply(resolvedPbr, builder);
 
-                // Prevent UE5 Char2026 textureless translucent Eyeshell / Cornea domes & Eyelashes
-                // from exporting as solid opaque pure white (default glTF baseColorFactor alpha = 1.0)
+                // Prevent UE5 Char2026 textureless translucent Eyeshell / Cornea domes, Eyelashes,
+                // Transparent overlays, and FlyawayHair cards from exporting as solid opaque pure white,
+                // and recover missing BaseColor/Emissive textures & colors from MaterialInstanceConstant parameters!
                 var lowerMatName = name.ToLowerInvariant();
                 bool hasBaseImage = builder.GetChannel(KnownChannel.BaseColor)?.Texture is not null;
+                if (!hasBaseImage && mat is UMaterialInstanceConstant)
+                {
+                    hasBaseImage = TryPopulateMissingMaterialInstanceParams(mat, builder, options);
+                }
+
                 if (!hasBaseImage)
                 {
-                    if (lowerMatName.Contains("eyeshell") || lowerMatName.Contains("eye_shell")
+                    if (lowerMatName == "transparent"
+                        || lowerMatName.Contains("_transparent")
+                        || lowerMatName.Contains("transparent_")
+                        || lowerMatName.Contains("eyeshell") || lowerMatName.Contains("eye_shell")
                         || lowerMatName.Contains("cornea") || lowerMatName.Contains("eyemoisture")
                         || lowerMatName.Contains("eye_moisture") || lowerMatName.Contains("eyeocclusion")
-                        || lowerMatName.Contains("tearline"))
+                        || lowerMatName.Contains("tearline") || lowerMatName.Contains("shadowproxy"))
                     {
-                        builder.WithBaseColor(new Vector4(1f, 1f, 1f, 0.06f))
-                            .WithMetallicRoughness(0.05f, 0.04f)
+                        builder.WithBaseColor(new Vector4(1f, 1f, 1f, 0.04f))
+                            .WithMetallicRoughness(0.05f, 0.05f)
+                            .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
+                    }
+                    else if (lowerMatName.Contains("flyawayhair") || lowerMatName.Contains("flyaway_hair"))
+                    {
+                        builder.WithBaseColor(new Vector4(0.85f, 0.85f, 0.9f, 0.06f))
+                            .WithMetallicRoughness(0.0f, 0.65f)
                             .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
                     }
                     else if (lowerMatName.Contains("eyelash") || lowerMatName.Contains("lashes"))
@@ -2649,6 +2664,185 @@ public static class Program
         var fallback = new MaterialBuilder(name).WithBaseColor(Vector4.One).WithMetallicRoughness(0, 1);
         cache[cacheKey] = fallback;
         return fallback;
+    }
+
+    /// <summary>
+    /// Walks a UMaterialInstanceConstant and its Parent chain to recover Diffuse/BaseColor/Emissive
+    /// textures and Vector/Scalar PBR parameters that CUE4Parse's default resolver did not map
+    /// (e.g. emote weapon/gadget shaders like MI_Gadget_HotRanchRip).
+    /// </summary>
+    private static bool TryPopulateMissingMaterialInstanceParams(
+        UMaterialInterface startMat,
+        MaterialBuilder builder,
+        ExportOptions options)
+    {
+        bool foundBaseTexture = false;
+        bool foundBaseColor = false;
+        bool foundEmissive = builder.GetChannel(KnownChannel.Emissive)?.Texture is not null;
+        float? metallicVal = null;
+        float? roughnessVal = null;
+
+        UMaterialInterface? current = startMat;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        for (int depth = 0; depth < 5 && current is not null; depth++)
+        {
+            if (!visited.Add(current.GetPathName())) break;
+
+            if (current is UMaterialInstanceConstant mic)
+            {
+                // 1. Scan TextureParameterValues for Diffuse / BaseColor / Albedo / Emissive
+                if (mic.TextureParameterValues is not null)
+                {
+                    UTexture? bestBaseTex = null;
+                    int bestBaseScore = -1;
+
+                    foreach (var tp in mic.TextureParameterValues)
+                    {
+                        var pName = (tp.ParameterInfo?.Name.Text ?? tp.Name ?? "").ToLowerInvariant();
+                        if (string.IsNullOrWhiteSpace(pName)) continue;
+
+                        UTexture? tex = null;
+                        try
+                        {
+                            if (tp.ParameterValue is not null && tp.ParameterValue.TryLoad<UTexture>(out var loadedTex))
+                                tex = loadedTex;
+                        }
+                        catch { }
+                        if (tex is null) continue;
+
+                        if (!foundEmissive && (pName.Contains("emissive") || pName.Contains("glow")))
+                        {
+                            try
+                            {
+                                var png = MaterialTextureConverter.Encode(new FMaterialTexture(tex), options);
+                                if (png is { Length: > 0 })
+                                {
+                                    ImageBuilder img = png;
+                                    img.Name = tex.Name;
+                                    builder.WithChannelImage(KnownChannel.Emissive, img);
+                                    foundEmissive = true;
+                                }
+                            }
+                            catch { }
+                            continue;
+                        }
+
+                        if (!foundBaseTexture)
+                        {
+                            bool excluded = pName.Contains("normal") || pName.Contains("_n")
+                                || pName.Contains("spec") || pName.Contains("_s")
+                                || pName.Contains("rough") || pName.Contains("metal")
+                                || pName.Contains("mask") || pName.Contains("noise")
+                                || pName.Contains("alpha") || pName.Contains("opacity")
+                                || pName.Contains("orm") || pName.Contains("srm")
+                                || pName.Contains("ao") || pName.Contains("ambient")
+                                || pName.Contains("bump") || pName.Contains("height")
+                                || pName.Contains("detail") || pName.Contains("fx")
+                                || pName.Contains("emissive") || pName.Contains("glow");
+                            if (excluded) continue;
+
+                            int score = 0;
+                            if (pName.Contains("diffuse") || pName.Contains("basecolor") || pName.Contains("albedo"))
+                                score = 100;
+                            else if (pName.Contains("color") || pName.Contains("main") || pName.EndsWith("_d"))
+                                score = 70;
+                            else if (pName.Contains("tex") || pName.Contains("layer"))
+                                score = 40;
+
+                            if (score > bestBaseScore)
+                            {
+                                bestBaseScore = score;
+                                bestBaseTex = tex;
+                            }
+                        }
+                    }
+
+                    if (!foundBaseTexture && bestBaseTex is not null)
+                    {
+                        try
+                        {
+                            var png = MaterialTextureConverter.Encode(new FMaterialTexture(bestBaseTex), options);
+                            if (png is { Length: > 0 })
+                            {
+                                ImageBuilder img = png;
+                                img.Name = bestBaseTex.Name;
+                                builder.WithChannelImage(KnownChannel.BaseColor, img);
+                                foundBaseTexture = true;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+
+                // 2. Scan VectorParameterValues for BaseColor / Tint / EmissiveColor
+                if (mic.VectorParameterValues is not null)
+                {
+                    foreach (var vp in mic.VectorParameterValues)
+                    {
+                        var pName = (vp.ParameterInfo?.Name.Text ?? vp.Name ?? "").ToLowerInvariant();
+                        if (string.IsNullOrWhiteSpace(pName) || vp.ParameterValue is null) continue;
+                        var lc = vp.ParameterValue.Value;
+
+                        if (!foundEmissive && (pName.Contains("emissive") || pName.Contains("glow")))
+                        {
+                            var rgb = new Vector3(Math.Max(0f, lc.R), Math.Max(0f, lc.G), Math.Max(0f, lc.B));
+                            if (rgb.LengthSquared() > 0.005f)
+                            {
+                                var strength = MathF.Max(1f, MathF.Max(rgb.X, MathF.Max(rgb.Y, rgb.Z)));
+                                builder.WithEmissive(rgb / strength, MathF.Min(strength, 2.5f));
+                                foundEmissive = true;
+                            }
+                        }
+                        else if (!foundBaseTexture && !foundBaseColor
+                            && (pName.Contains("basecolor") || pName.Contains("diffuse") || pName.Contains("albedo")
+                                || pName.Contains("tint") || pName.Contains("metalcolor") || pName.Contains("primarycolor")
+                                || pName == "color" || pName.Contains("blade")))
+                        {
+                            float r = Math.Clamp(lc.R, 0f, 1f);
+                            float g = Math.Clamp(lc.G, 0f, 1f);
+                            float b = Math.Clamp(lc.B, 0f, 1f);
+                            // Skip default neutral pure-white tint unless it's clearly colored/darkened
+                            if (r < 0.96f || g < 0.96f || b < 0.96f)
+                            {
+                                builder.WithBaseColor(new Vector4(r, g, b, 1f));
+                                foundBaseColor = true;
+                            }
+                        }
+                    }
+                }
+
+                // 3. Scan ScalarParameterValues for Metallic / Roughness
+                if (mic.ScalarParameterValues is not null)
+                {
+                    foreach (var sp in mic.ScalarParameterValues)
+                    {
+                        var pName = (sp.ParameterInfo?.Name.Text ?? sp.Name ?? "").ToLowerInvariant();
+                        if (metallicVal is null && pName.Contains("metal"))
+                            metallicVal = Math.Clamp(sp.ParameterValue, 0f, 1f);
+                        else if (roughnessVal is null && pName.Contains("rough"))
+                            roughnessVal = Math.Clamp(sp.ParameterValue, 0.05f, 1f);
+                    }
+                }
+
+                // Walk up Parent material instance chain
+                if (mic.Parent is not null && !mic.Parent.IsNull && mic.Parent.TryLoad<UMaterialInterface>(out var parentMat) && parentMat is not null)
+                    current = parentMat;
+                else
+                    break;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (metallicVal.HasValue || roughnessVal.HasValue)
+        {
+            builder.WithMetallicRoughness(metallicVal ?? 0.25f, roughnessVal ?? 0.45f);
+        }
+
+        return foundBaseTexture || foundBaseColor;
     }
 
     private static void ApplyMaterialParamPatch(
@@ -3161,18 +3355,19 @@ public static class Program
                 {
                     var propParts = new List<ResolvedMeshPart>();
                     var seenPropMeshes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    var notifyOverrides = ExtractMaterialOverrides(target);
 
                     if (TryLoadReferencedObject<USkeletalMesh>(target, "SkeletalMeshProp", out var skProp)
                         && skProp is not null && !IsPlaceholderEmptyMesh(skProp.Name))
                     {
                         seenPropMeshes.Add(skProp.GetPathName());
-                        propParts.Add(new ResolvedMeshPart(skProp.Name, "prop", 0, skProp, null, new()));
+                        propParts.Add(new ResolvedMeshPart(skProp.Name, "prop", 0, skProp, null, new(notifyOverrides)));
                     }
                     if (TryLoadReferencedObject<UStaticMesh>(target, "StaticMeshProp", out var stProp)
                         && stProp is not null && !IsPlaceholderEmptyMesh(stProp.Name)
                         && seenPropMeshes.Add(stProp.GetPathName()))
                     {
-                        propParts.Add(new ResolvedMeshPart(stProp.Name, "prop", 1, null, stProp, new()));
+                        propParts.Add(new ResolvedMeshPart(stProp.Name, "prop", 1, null, stProp, new(notifyOverrides)));
                     }
                     if (propParts.Count == 0 && TryLoadReferencedObject<UObject>(target, "ActorProp", out var actorProp) && actorProp is not null)
                     {
@@ -3254,7 +3449,10 @@ public static class Program
                                     isSkinned: true
                                 );
 
-                                sceneBuilder.AddSkinnedMesh(pMeshBuilder, Matrix4x4.Identity, propJoints);
+                                // CRITICAL: Pass propMountNode.WorldMatrix (NOT Identity!) so SharpGLTF computes
+                                // IBM = Inverse(propMountWorld * propBone) * propMountWorld = Inverse(propBone),
+                                // keeping the prop locked 100% onto the hand/weapon socket with exact orientation!
+                                sceneBuilder.AddSkinnedMesh(pMeshBuilder, propMountNode.WorldMatrix, propJoints);
                                 exportedPropMeshes++;
                             }
                             else if (pp.StaticMesh is not null)

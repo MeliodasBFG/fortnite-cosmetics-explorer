@@ -1498,10 +1498,10 @@ async fn test_variants_independent_cache_and_uedb_mappings_schema() {
     assert_eq!(v1_reversed.model_path, v1.model_path);
     assert_eq!(backend.export_calls.load(Ordering::SeqCst), calls_before);
 
-    // Emote cache key must include #fxv2 so legacy prop-less cache never shadows new props+VFX export
+    // Emote cache key must include #fxv3 so legacy pre-fxv3 cache never shadows fixed prop-worldmatrix & PBR export
     let emote_res = model_resolver.resolve_cosmetic_with_variants(&emote, Some(&det_44), Some(&cfg_44), true, &[]);
     assert_eq!(emote_res.origin, ORIGIN_GAME_ASSET);
-    assert!(emote_res.asset_path.unwrap().ends_with("#fxv2"));
+    assert!(emote_res.asset_path.unwrap().ends_with("#fxv3"));
 
     let _ = fs::remove_dir_all(&root);
 }
