@@ -2870,6 +2870,58 @@ impl Database {
             );
         }
 
+        // One-time Sidekick/Companion cache refresh (v1: head/body-locked attach_emote_* accessories,
+        // world-aligned delta idle retargeting, default channel variants, VertexCrunch & Hide Element culling)
+        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v2";
+        let current_sidekick_epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM pipeline_state WHERE key = 'sidekick_export_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if current_sidekick_epoch.as_deref() != Some(TARGET_SIDEKICK_EXPORT_EPOCH) {
+            let mut stale_sidekick_paths: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT gltf_path FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_sidekick_paths.push(p);
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT file_path FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_sidekick_paths.push(p);
+                    }
+                }
+            }
+            for p in stale_sidekick_paths {
+                let path = std::path::Path::new(&p);
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            let _ = conn.execute(
+                "DELETE FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%'",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%')",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO pipeline_state (key, value, updated_at)
+                 VALUES ('sidekick_export_epoch', ?1, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                [TARGET_SIDEKICK_EXPORT_EPOCH],
+            );
+        }
+
         let removed = conn
             .execute(
                 "DELETE FROM local_assets

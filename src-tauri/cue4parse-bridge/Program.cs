@@ -1592,10 +1592,12 @@ public static class Program
             }
         }
 
-        // 8. Apply requested ItemVariants (Part swaps, Mesh swaps, Material swaps, Material parameter overrides)
-        if (requestedVariantTags is { Count: > 0 })
+        // 8. Apply requested ItemVariants (and channel defaults for Companions/Sidekicks whose
+        // default outfit/accessory visibility lives in ItemVariants bIsDefault=true options)
+        bool isCompanionDef = obj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
+        if ((requestedVariantTags is { Count: > 0 }) || isCompanionDef)
         {
-            ApplyItemVariants(obj, requestedVariantTags, parts, variantState);
+            ApplyItemVariants(obj, requestedVariantTags ?? [], parts, variantState, applyChannelDefaults: isCompanionDef);
         }
 
         parts.Sort((a, b) => a.SortOrder.CompareTo(b.SortOrder));
@@ -1606,7 +1608,8 @@ public static class Program
         UObject cosmeticObj,
         List<string> requestedTags,
         List<ResolvedMeshPart> parts,
-        VariantApplicationState variantState)
+        VariantApplicationState variantState,
+        bool applyChannelDefaults = false)
     {
         var reqSet = new HashSet<string>(
             requestedTags
@@ -1614,13 +1617,86 @@ public static class Program
                 .Select(t => t.Trim()),
             StringComparer.OrdinalIgnoreCase
         );
-        if (reqSet.Count == 0) return;
+        if (reqSet.Count == 0 && !applyChannelDefaults) return;
 
         foreach (var varObj in LoadObjectArray(cosmeticObj, "ItemVariants"))
         {
             var channelTag = ReadGameplayTag(varObj, "VariantChannelTag");
             var channelShort = ShortTagSuffix(channelTag) ?? "";
 
+            // Handle UE5 FortCosmeticMaterialParameterSetVariant (used by customizable Sidekicks like
+            // Jack-O'-Cat / Calabagato, Slurp Puppy, cats & dogs to supply default Base/Accent colors)
+            if (applyChannelDefaults
+                && varObj.ExportType.Contains("MaterialParameterSetVariant", StringComparison.OrdinalIgnoreCase)
+                && varObj.TryGetValue(out FStructFallback mpsInline, "InlineVariant")
+                && mpsInline is not null)
+            {
+                var defTag = ShortTagSuffix(ReadGameplayTagFromStruct(mpsInline, "DefaultActiveVariantTag")) ?? "Mat0";
+                UObject? choicesAsset = null;
+                if (mpsInline.TryGetValue(out FPackageIndex cPkg, "MaterialParameterSetChoices") && !cPkg.IsNull)
+                    try { cPkg.TryLoad(out choicesAsset); } catch { }
+                else if (mpsInline.TryGetValue(out FSoftObjectPath cSoft, "MaterialParameterSetChoices") && !string.IsNullOrWhiteSpace(cSoft.AssetPathName.Text))
+                    try { cSoft.TryLoad(out choicesAsset); } catch { }
+
+                if (choicesAsset is not null
+                    && choicesAsset.TryGetValue(out FStructFallback[] choices, "Choices")
+                    && choices is { Length: > 0 }
+                    && mpsInline.TryGetValue(out FSoftObjectPath[] targets, "MaterialsToAlter")
+                    && targets is { Length: > 0 })
+                {
+                    FStructFallback? chosen = null;
+                    foreach (var ch in choices)
+                    {
+                        var cTag = ShortTagSuffix(ReadGameplayTagFromStruct(ch, "CustomizationVariantTag"));
+                        if (!string.IsNullOrWhiteSpace(cTag) && cTag.Equals(defTag, StringComparison.OrdinalIgnoreCase))
+                        {
+                            chosen = ch;
+                            break;
+                        }
+                    }
+                    chosen ??= choices[0];
+
+                    if (chosen.TryGetValue(out FStructFallback matParams, "MaterialParamsToApply") && matParams is not null)
+                    {
+                        MergeMaterialParamStructIntoTargets(matParams, targets, variantState);
+                    }
+                }
+                continue;
+            }
+
+            // Handle UE5 FortCosmeticRichColorVariant (DefaultStartingColor + ColorParamName -> MaterialsToAlter)
+            if (applyChannelDefaults
+                && varObj.ExportType.Contains("RichColorVariant", StringComparison.OrdinalIgnoreCase)
+                && varObj.TryGetValue(out FStructFallback rcInline, "InlineVariant")
+                && rcInline is not null
+                && rcInline.TryGetValue(out FStructFallback rcVar, "RichColorVar")
+                && rcVar is not null)
+            {
+                if (rcVar.TryGetValue(out FLinearColor defCol, "DefaultStartingColor")
+                    && rcVar.TryGetValue(out FName colParamName, "ColorParamName")
+                    && rcVar.TryGetValue(out FSoftObjectPath[] targets, "MaterialsToAlter")
+                    && targets is { Length: > 0 })
+                {
+                    var v4 = new Vector4(
+                        Math.Clamp(defCol.R, 0f, 4f),
+                        Math.Clamp(defCol.G, 0f, 4f),
+                        Math.Clamp(defCol.B, 0f, 4f),
+                        Math.Clamp(defCol.A, 0f, 1f)
+                    );
+                    foreach (var targetSoft in targets)
+                    {
+                        if (string.IsNullOrWhiteSpace(targetSoft.AssetPathName.Text)) continue;
+                        var tNorm = NormalizeAssetObjectPath(targetSoft.AssetPathName.Text);
+                        var tStem = Path.GetFileNameWithoutExtension(tNorm);
+                        variantState.GetOrCreatePatch(tNorm, byPath: true).ColorParams[colParamName.Text] = v4;
+                        if (!string.IsNullOrWhiteSpace(tStem))
+                            variantState.GetOrCreatePatch(tStem, byPath: false).ColorParams[colParamName.Text] = v4;
+                    }
+                }
+                continue;
+            }
+
+            var optionArrays = new List<FStructFallback[]>();
             foreach (var optProp in new[]
             {
                 "PartOptions",
@@ -1628,15 +1704,39 @@ public static class Program
                 "MeshOptions",
                 "DynamicOptions",
                 "GenericTagOptions",
-                "ParticleOptions"
+                "ParticleOptions",
+                "PropertyOptions"
             })
             {
-                if (!varObj.TryGetValue(out FStructFallback[] optArr, optProp) || optArr is null || optArr.Length == 0)
-                    continue;
+                if (varObj.TryGetValue(out FStructFallback[] optArr, optProp) && optArr is not null && optArr.Length > 0)
+                    optionArrays.Add(optArr);
+            }
 
+            if (optionArrays.Count == 0) continue;
+
+            // Check whether caller explicitly requested an option in this channel;
+            // if not and applyChannelDefaults is enabled, fall back to the channel's bIsDefault=true option(s).
+            bool channelHasExplicitMatch = false;
+            if (reqSet.Count > 0)
+            {
+                foreach (var optArr in optionArrays)
+                {
+                    if (optArr.Any(opt => VariantOptionMatches(opt, channelShort, reqSet)))
+                    {
+                        channelHasExplicitMatch = true;
+                        break;
+                    }
+                }
+            }
+
+            foreach (var optArr in optionArrays)
+            {
                 foreach (var opt in optArr)
                 {
-                    if (!VariantOptionMatches(opt, channelShort, reqSet))
+                    bool shouldApply = channelHasExplicitMatch
+                        ? VariantOptionMatches(opt, channelShort, reqSet)
+                        : (applyChannelDefaults && opt.TryGetValue(out bool isDef, "bIsDefault") && isDef);
+                    if (!shouldApply)
                         continue;
 
                     // 1) VariantParts -> swap/remove/add CharacterParts by CharacterPartType!
@@ -1846,6 +1946,82 @@ public static class Program
                     parts[i] = p with { Name = newStat.Name, SkeletalMesh = null, StaticMesh = newStat };
                 }
             }
+        }
+    }
+
+    private static void MergeMaterialParamStructIntoTargets(
+        FStructFallback block,
+        FSoftObjectPath[] targets,
+        VariantApplicationState variantState)
+    {
+        var colors = new List<(string Name, Vector4 Value)>();
+        if (block.TryGetValue(out FStructFallback[] colorParams, "ColorParams") && colorParams is not null)
+        {
+            foreach (var cp in colorParams)
+            {
+                if (cp.TryGetValue(out FName pname, "ParamName")
+                    && cp.TryGetValue(out FLinearColor lcol, "Value"))
+                {
+                    colors.Add((pname.Text, new Vector4(
+                        Math.Clamp(lcol.R, 0f, 4f),
+                        Math.Clamp(lcol.G, 0f, 4f),
+                        Math.Clamp(lcol.B, 0f, 4f),
+                        Math.Clamp(lcol.A, 0f, 1f)
+                    )));
+                }
+            }
+        }
+
+        var textures = new List<(string Name, UTexture2D Value)>();
+        if (block.TryGetValue(out FStructFallback[] texParams, "TextureParams") && texParams is not null)
+        {
+            foreach (var tp in texParams)
+            {
+                if (tp.TryGetValue(out FName pname, "ParamName")
+                    && tp.TryGetValue(out FSoftObjectPath tSoft, "Value")
+                    && !string.IsNullOrWhiteSpace(tSoft.AssetPathName.Text))
+                {
+                    try
+                    {
+                        if (tSoft.TryLoad<UTexture2D>(out var tex) && tex is not null)
+                            textures.Add((pname.Text, tex));
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        var floats = new List<(string Name, float Value)>();
+        if (block.TryGetValue(out FStructFallback[] floatParams, "FloatParams") && floatParams is not null)
+        {
+            foreach (var fp in floatParams)
+            {
+                if (fp.TryGetValue(out FName pname, "ParamName")
+                    && fp.TryGetValue(out float fval, "Value"))
+                {
+                    floats.Add((pname.Text, fval));
+                }
+            }
+        }
+
+        if (colors.Count == 0 && textures.Count == 0 && floats.Count == 0) return;
+
+        foreach (var targetSoft in targets)
+        {
+            if (string.IsNullOrWhiteSpace(targetSoft.AssetPathName.Text)) continue;
+            var tNorm = NormalizeAssetObjectPath(targetSoft.AssetPathName.Text);
+            var tStem = Path.GetFileNameWithoutExtension(tNorm);
+
+            void MergeInto(MaterialParamPatch patch)
+            {
+                foreach (var (k, v) in colors) patch.ColorParams[k] = v;
+                foreach (var (k, v) in textures) patch.TextureParams[k] = v;
+                foreach (var (k, v) in floats) patch.FloatParams[k] = v;
+            }
+
+            MergeInto(variantState.GetOrCreatePatch(tNorm, byPath: true));
+            if (!string.IsNullOrWhiteSpace(tStem))
+                MergeInto(variantState.GetOrCreatePatch(tStem, byPath: false));
         }
     }
 
@@ -2656,21 +2832,24 @@ public static class Program
                 return;
 
             int score = 0;
-            if ((n.Contains("frontend") || n.Contains("lobby")) && n.Contains("idle")) score = 120;
-            else if (n.Contains("idle_stand") || n.Contains("stand_idle") || n.Contains("idle_loop") || n.Contains("idle_01") || n.Contains("idle_base") || n.Contains("neutral_idle") || n.Contains("cor_idle")) score = 105;
-            else if (n.EndsWith("_idle") || n.EndsWith("_idle_m") || n.EndsWith("_idle_lp")) score = 95;
+            if ((n.Contains("frontend") || n.Contains("lobby")) && n.Contains("idle")) score = 135;
+            else if (n.Contains("cor_stand_pose") || n.EndsWith("_stand_pose") || n.EndsWith("_pose_idle")) score = 130;
+            else if (n.Contains("cor_idle_lp") || n.Contains("idle_stand") || n.Contains("stand_idle") || n.Contains("neutral_idle") || n.Contains("idle_01")) score = 125;
+            else if (n.Contains("cor_base_pose") || n.EndsWith("_base_pose")) score = 110;
+            else if (n.Contains("idle_loop") || n.Contains("idle_base") || n.EndsWith("_idle") || n.EndsWith("_idle_m") || n.EndsWith("_idle_lp")) score = 95;
             else if (n.Contains("idle") && !n.Contains("fidget") && !n.Contains("react") && !n.Contains("sleep") && !n.Contains("sit")) score = 85;
             else if (n.Contains("idle")) score = 70;
-            else if (n.Contains("stand") || n.Contains("breath")) score = 45;
-            else if (n.Contains("sit")) score = 30;
+            else if (n.Contains("stand") || n.Contains("breath")) score = 60;
+            else if (n.Contains("sit")) score = 35;
             else score = 10;
 
-            // Prefer neutral/relaxed/happy lobby idles over angry/scared/sad/react variants
+            // Prefer calm/neutral/happy standing lobby poses over angry/scared/sad/react/worried poses
             if (n.Contains("neutral") || n.Contains("default") || n.Contains("relaxed") || n.Contains("happy") || n.Contains("normal"))
                 score += 20;
             if (n.Contains("angry") || n.Contains("mad") || n.Contains("sad") || n.Contains("scared") || n.Contains("fear")
-                || n.Contains("hurt") || n.Contains("sleep") || n.Contains("tired") || n.Contains("crouch") || n.Contains("react"))
-                score -= 25;
+                || n.Contains("worried") || n.Contains("bored") || n.Contains("hurt") || n.Contains("sleep")
+                || n.Contains("tired") || n.Contains("crouch") || n.Contains("react"))
+                score -= 40;
 
             if (anim is UAnimSequence) score += 5;
 
@@ -2686,7 +2865,7 @@ public static class Program
             var lp = rawName.ToLowerInvariant();
             if (lp.Contains("_add") || lp.Contains("additive") || lp.Contains("blendspace") || lp.Contains("bs_"))
                 return;
-            if (lp.Contains("idle") || lp.Contains("lobby") || lp.Contains("frontend") || lp.Contains("stand") || bestScore < 40)
+            if (lp.Contains("idle") || lp.Contains("lobby") || lp.Contains("frontend") || lp.Contains("stand") || lp.Contains("pose") || bestScore < 40)
             {
                 try { ConsiderAnim(loader()); } catch { }
             }
@@ -2745,6 +2924,23 @@ public static class Program
         return bestIdle;
     }
 
+    private static bool IsBlockedCompanionIdleBoneName(string boneName)
+    {
+        if (string.IsNullOrWhiteSpace(boneName)) return true;
+        var lower = boneName.Trim().ToLowerInvariant();
+        if (lower == "root"
+            || lower == "attach"
+            || lower.StartsWith("attach_emote")
+            || lower.StartsWith("ik_")
+            || lower.StartsWith("vb ")
+            || lower.StartsWith("weapon")
+            || lower.StartsWith("prop_")
+            || lower.StartsWith("camera")
+            || lower.Contains("center_of_mass"))
+            return true;
+        return IsBlockedEmoteAnimBoneName(boneName);
+    }
+
     private static void TryEmbedCompanionIdleAnimation(
         UAnimationAsset idleAnim,
         Dictionary<string, NodeBuilder> sharedBones,
@@ -2774,6 +2970,18 @@ public static class Program
                 bonesCI.TryAdd(kv.Key, kv.Value);
             }
 
+            // Precompute source world-space rest rotations so every bone uses world-aligned delta retargeting
+            // (eliminates 90/180-deg ear, shoulder, fin, eye, and finger twists across different companion rigs!).
+            var srcWorldRest = new Quaternion[boneCount];
+            for (int i = 0; i < boneCount; i++)
+            {
+                var localR = ToGltfQuaternion(bonePoses[i].Rotation);
+                int pi = boneInfos[i].ParentIndex;
+                srcWorldRest[i] = (pi >= 0 && pi < i)
+                    ? Quaternion.Normalize(srcWorldRest[pi] * localR)
+                    : localR;
+            }
+
             // Compute hip height ratio so companions stay accurately grounded on the pedestal
             float hipScale = 1.0f;
             for (int i = 0; i < boneCount; i++)
@@ -2781,7 +2989,8 @@ public static class Program
                 var bn = boneInfos[i].Name.Text;
                 if (bn.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
                     || bn.Equals("hips", StringComparison.OrdinalIgnoreCase)
-                    || bn.Equals("cog", StringComparison.OrdinalIgnoreCase))
+                    || bn.Equals("cog", StringComparison.OrdinalIgnoreCase)
+                    || bn.Equals("body_01", StringComparison.OrdinalIgnoreCase))
                 {
                     var srcPos = (Vector3)Gltf.SwapYZ(bonePoses[i].Translation * UnitScale);
                     if (srcPos.Y > 0.05f && bonesCI.TryGetValue(bn, out var tgtHip))
@@ -2801,28 +3010,55 @@ public static class Program
             float maxDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, 12.0f);
             int step = Math.Max(1, (int)MathF.Round(fps / 15.0f));
 
+            var sampleFrames = new List<(int Frame, float TimeSec)>();
+            for (int f = 0; f < numFrames; f += step)
+            {
+                float tSec = f / fps;
+                if (tSec > maxDur + 0.001f) break;
+                sampleFrames.Add((f, tSec));
+            }
+            if (sampleFrames.Count == 0) sampleFrames.Add((0, 0f));
+
+            // Track animated local transforms per bone so root-parented attach_emote_* accessory bones
+            // (e.g. Puss in Boots' hat, Mr. PB's top hat, Empress's crown, Calabagato's pumpkin, Calm Capy's orange)
+            // stay rigidly locked to the companion's head/body on every frame instead of floating or snapping 90 deg!
+            var animatedLocalRots = new Dictionary<NodeBuilder, Quaternion[]>();
+            var animatedLocalPos = new Dictionary<NodeBuilder, Vector3[]>();
+
             for (int b = 0; b < boneCount; b++)
             {
                 var track = seq.Tracks[b];
                 if (!track.HasKeys()) continue;
                 var bName = boneInfos[b].Name.Text;
-                if (IsBlockedEmoteAnimBoneName(bName)) continue;
+                if (IsBlockedCompanionIdleBoneName(bName)) continue;
                 if (!bonesCI.TryGetValue(bName, out var targetNode)) continue;
 
                 var basePose = bonePoses[b];
+                var srcLocalRest = ToGltfQuaternion(basePose.Rotation);
+                var srcLocalRestInv = Quaternion.Inverse(srcLocalRest);
+                var srcRestPos = (Vector3)Gltf.SwapYZ(basePose.Translation * UnitScale);
+
+                var tgtLocalRest = Quaternion.Normalize(targetNode.LocalTransform.Rotation);
+                var tgtRestPos = targetNode.LocalTransform.Translation;
+                var tgtWorldRest = GetNodeWorldRotation(targetNode);
+                var qAlign = Quaternion.Normalize(Quaternion.Inverse(tgtWorldRest) * srcWorldRest[b]);
+                var qAlignInv = Quaternion.Inverse(qAlign);
+
                 var rotCurve = track.KeyQuat.Length > 0 ? targetNode.UseRotation(clipName) : null;
                 bool allowPos = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("hips", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("cog", StringComparison.OrdinalIgnoreCase)
+                    || bName.Equals("body_01", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("root_jnt", StringComparison.OrdinalIgnoreCase);
                 var posCurve = (allowPos && track.KeyPos.Length > 0) ? targetNode.UseTranslation(clipName) : null;
 
-                Quaternion? prevQ = null;
-                for (int f = 0; f < numFrames; f += step)
-                {
-                    float tSec = f / fps;
-                    if (tSec > maxDur + 0.001f) break;
+                var rotSamples = rotCurve is not null ? new Quaternion[sampleFrames.Count] : null;
+                var posSamples = posCurve is not null ? new Vector3[sampleFrames.Count] : null;
 
+                Quaternion? prevQ = null;
+                for (int si = 0; si < sampleFrames.Count; si++)
+                {
+                    var (f, tSec) = sampleFrames[si];
                     var q = basePose.Rotation;
                     var p = basePose.Translation;
                     var s = basePose.Scale3D;
@@ -2831,16 +3067,128 @@ public static class Program
                     if (rotCurve is not null)
                     {
                         var gq = ToGltfQuaternion(q);
-                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, gq) < 0f)
-                            gq = new Quaternion(-gq.X, -gq.Y, -gq.Z, -gq.W);
-                        prevQ = gq;
-                        rotCurve.SetPoint(tSec, gq);
+                        var srcDelta = Quaternion.Normalize(srcLocalRestInv * gq);
+                        var alignedDelta = Quaternion.Normalize(qAlign * srcDelta * qAlignInv);
+                        var outQ = Quaternion.Normalize(tgtLocalRest * alignedDelta);
+                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, outQ) < 0f)
+                            outQ = new Quaternion(-outQ.X, -outQ.Y, -outQ.Z, -outQ.W);
+                        prevQ = outQ;
+                        rotCurve.SetPoint(tSec, outQ);
+                        rotSamples![si] = outQ;
                     }
                     if (posCurve is not null)
                     {
-                        var gp = (Vector3)Gltf.SwapYZ(p * UnitScale) * hipScale;
+                        var curPos = (Vector3)Gltf.SwapYZ(p * UnitScale);
+                        var gp = tgtRestPos + (curPos - srcRestPos) * hipScale;
                         if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                        {
                             posCurve.SetPoint(tSec, gp);
+                            posSamples![si] = gp;
+                        }
+                        else
+                        {
+                            posSamples![si] = tgtRestPos;
+                        }
+                    }
+                }
+
+                if (rotSamples is not null) animatedLocalRots[targetNode] = rotSamples;
+                if (posSamples is not null) animatedLocalPos[targetNode] = posSamples;
+            }
+
+            // Lock non-zero root-parented attach / attach_emote_* accessory bones to their nearest body anchor
+            // (typically `head` for hats/crowns/pumpkins/oranges, or `spine_05`/`pelvis` for body props).
+            if (bonesCI.TryGetValue("root", out var rootNode))
+            {
+                var candidateAnchorNames = new[]
+                {
+                    "head", "neck_02", "neck_01", "spine_05", "spine_04", "spine_03", "spine_01", "pelvis", "body_01"
+                };
+                var availableAnchors = new List<(string Name, NodeBuilder Node, Vector3 RestWorldPos)>();
+                foreach (var an in candidateAnchorNames)
+                {
+                    if (bonesCI.TryGetValue(an, out var aNode))
+                    {
+                        availableAnchors.Add((an, aNode, aNode.WorldMatrix.Translation));
+                    }
+                }
+
+                if (availableAnchors.Count > 0 && Matrix4x4.Invert(rootNode.WorldMatrix, out var rootRestWorldInv))
+                {
+                    Matrix4x4 EvalWorldMatrixAtFrame(NodeBuilder node, int si)
+                    {
+                        var chain = new List<NodeBuilder>();
+                        for (var cur = node; cur is not null; cur = cur.Parent)
+                            chain.Add(cur);
+                        Matrix4x4 world = Matrix4x4.Identity;
+                        for (int ci = chain.Count - 1; ci >= 0; ci--)
+                        {
+                            var n = chain[ci];
+                            var lt = n.LocalTransform;
+                            var pos = animatedLocalPos.TryGetValue(n, out var pa) ? pa[si] : lt.Translation;
+                            var rot = animatedLocalRots.TryGetValue(n, out var ra) ? ra[si] : lt.Rotation;
+                            var scl = lt.Scale;
+                            var localMat = Matrix4x4.CreateScale(scl)
+                                * Matrix4x4.CreateFromQuaternion(Quaternion.Normalize(rot))
+                                * Matrix4x4.CreateTranslation(pos);
+                            world = localMat * world;
+                        }
+                        return world;
+                    }
+
+                    foreach (var kv in bonesCI)
+                    {
+                        var bn = kv.Key;
+                        var attachNode = kv.Value;
+                        if (attachNode.Parent != rootNode) continue;
+                        if (!bn.Equals("attach", StringComparison.OrdinalIgnoreCase)
+                            && !bn.StartsWith("attach_emote", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        if (attachNode.LocalTransform.Translation.LengthSquared() <= 0.0004f)
+                            continue;
+
+                        var attachRestWorld = attachNode.WorldMatrix;
+                        var attachPos = attachRestWorld.Translation;
+
+                        // Pick closest body anchor (prefer `head` when attach is at or above head height, e.g. hats/crowns)
+                        NodeBuilder? bestAnchor = null;
+                        float bestDist = float.MaxValue;
+                        foreach (var (an, aNode, aPos) in availableAnchors)
+                        {
+                            float d = Vector3.Distance(attachPos, aPos);
+                            if (an == "head" && attachPos.Y >= aPos.Y - 0.05f) d *= 0.65f;
+                            if (d < bestDist)
+                            {
+                                bestDist = d;
+                                bestAnchor = aNode;
+                            }
+                        }
+                        if (bestAnchor is null) continue;
+                        if (!Matrix4x4.Invert(bestAnchor.WorldMatrix, out var anchorRestWorldInv)) continue;
+
+                        // Rigid rest offset in anchor space: attachRestWorld = M_offset * anchorRestWorld
+                        var offsetInAnchor = attachRestWorld * anchorRestWorldInv;
+                        var aRotCurve = attachNode.UseRotation(clipName);
+                        var aPosCurve = attachNode.UseTranslation(clipName);
+                        Quaternion? prevAttachQ = null;
+
+                        for (int si = 0; si < sampleFrames.Count; si++)
+                        {
+                            float tSec = sampleFrames[si].TimeSec;
+                            var anchorAnimWorld = EvalWorldMatrixAtFrame(bestAnchor, si);
+                            var attachAnimWorld = offsetInAnchor * anchorAnimWorld;
+                            var attachLocalMat = attachAnimWorld * rootRestWorldInv;
+                            if (Matrix4x4.Decompose(attachLocalMat, out _, out var outRot, out var outPos))
+                            {
+                                outRot = Quaternion.Normalize(outRot);
+                                if (prevAttachQ.HasValue && Quaternion.Dot(prevAttachQ.Value, outRot) < 0f)
+                                    outRot = new Quaternion(-outRot.X, -outRot.Y, -outRot.Z, -outRot.W);
+                                prevAttachQ = outRot;
+                                aRotCurve.SetPoint(tSec, outRot);
+                                if (float.IsFinite(outPos.X) && float.IsFinite(outPos.Y) && float.IsFinite(outPos.Z))
+                                    aPosCurve.SetPoint(tSec, outPos);
+                            }
+                        }
                     }
                 }
             }
@@ -3523,10 +3871,10 @@ public static class Program
                     }
                 }
 
-                // Apply VariantMaterialParams overrides (colors / textures / emissives)
+                // Apply VariantMaterialParams overrides (colors / textures / emissives / custom color masks)
                 if (patch is not null)
                 {
-                    ApplyMaterialParamPatch(builder, patch, options);
+                    ApplyMaterialParamPatch(builder, mat, patch, options);
                 }
 
                 cache[cacheKey] = builder;
@@ -4260,6 +4608,7 @@ public static class Program
 
     private static void ApplyMaterialParamPatch(
         MaterialBuilder builder,
+        UMaterialInterface? rawMat,
         MaterialParamPatch patch,
         ExportOptions options)
     {
@@ -4297,29 +4646,209 @@ public static class Program
             }
         }
 
-        // Color parameter overrides (e.g. Blackheart skeleton glow Color, tint colors, clothing colors)
+        // Composite masked multi-zone custom colors (e.g. Companion Custom Color Mask + Primary/Secondary/Tertiary Color
+        // + TechArtMask ClothFuzzTint) directly onto BaseColor texture so customizable Sidekicks render in full color!
+        bool bakedCustomMask = TryBakeCustomColorMaskOntoMaterial(builder, rawMat, patch, options);
+
+        // Color parameter overrides (e.g. Blackheart skeleton glow Color, EmissiveTint, tint colors)
         foreach (var (paramName, col) in patch.ColorParams)
         {
-            var lower = paramName.ToLowerInvariant();
+            var lower = paramName.ToLowerInvariant().Replace(" ", "");
             if (lower.Contains("emissive") || lower.Contains("glow") || lower == "color" || lower.Contains("fx"))
             {
                 var rgb = new Vector3(Math.Max(0, col.X), Math.Max(0, col.Y), Math.Max(0, col.Z));
                 if (rgb.LengthSquared() > 0.001f)
                 {
+                    // Convert linear Unreal color to display-friendly emissive RGB
+                    var srgb = new Vector3(
+                        MathF.Pow(Math.Clamp(rgb.X, 0f, 1f), 1f / 2.2f),
+                        MathF.Pow(Math.Clamp(rgb.Y, 0f, 1f), 1f / 2.2f),
+                        MathF.Pow(Math.Clamp(rgb.Z, 0f, 1f), 1f / 2.2f)
+                    );
                     var strength = MathF.Max(1f, MathF.Max(rgb.X, MathF.Max(rgb.Y, rgb.Z)));
-                    builder.WithEmissive(rgb / strength, MathF.Min(strength, 3.0f));
+                    builder.WithEmissive(srgb, MathF.Min(strength, 2.5f));
                 }
             }
-            else if (lower.Contains("basecolor") || lower.Contains("diffuse") || lower.Contains("tint") || lower.Contains("albedo") || lower.Contains("cloth"))
+            else if (!bakedCustomMask && (lower.Contains("basecolor") || lower.Contains("diffuse") || lower.Contains("tint") || lower.Contains("albedo") || lower.Contains("cloth")))
             {
+                if (lower.Contains("clothfuzz")) continue; // Handled via TechArtMask channel, never tint whole mesh
                 var clamped = new Vector4(
-                    Math.Clamp(col.X, 0f, 1f),
-                    Math.Clamp(col.Y, 0f, 1f),
-                    Math.Clamp(col.Z, 0f, 1f),
+                    MathF.Pow(Math.Clamp(col.X, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(col.Y, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(col.Z, 0f, 1f), 1f / 2.2f),
                     1.0f
                 );
                 builder.WithBaseColor(clamped);
             }
+        }
+    }
+
+    private static bool TryBakeCustomColorMaskOntoMaterial(
+        MaterialBuilder builder,
+        UMaterialInterface? rawMat,
+        MaterialParamPatch patch,
+        ExportOptions options)
+    {
+        if (rawMat is null || patch.ColorParams.Count == 0) return false;
+
+        Vector4? FindColor(params string[] keys)
+        {
+            foreach (var k in keys)
+            {
+                foreach (var kv in patch.ColorParams)
+                {
+                    if (kv.Key.Replace(" ", "").Equals(k, StringComparison.OrdinalIgnoreCase))
+                        return kv.Value;
+                }
+            }
+            return null;
+        }
+
+        var primaryCol = FindColor("PrimaryColor", "ColorA", "BaseColor");
+        var secondaryCol = FindColor("SecondaryColor", "ColorB");
+        var tertiaryCol = FindColor("TertiaryColor", "ColorC");
+        var clothFuzzCol = FindColor("ClothFuzzTint");
+
+        if (primaryCol is null && secondaryCol is null && tertiaryCol is null && clothFuzzCol is null)
+            return false;
+
+        var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+        var hVec = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+        var hScal = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        CollectMaterialInstanceChainParams(rawMat, hTex, hVec, hScal);
+
+        UTexture? customMaskTex = null;
+        foreach (var k in new[] { "Custom Color Mask", "CustomColorMask", "ColorMask" })
+        {
+            if (hTex.TryGetValue(k, out var t)) { customMaskTex = t; break; }
+        }
+        UTexture? techArtMaskTex = null;
+        if (clothFuzzCol is not null && hTex.TryGetValue("TechArtMask", out var tam))
+            techArtMaskTex = tam;
+
+        if (customMaskTex is null && techArtMaskTex is null) return false;
+
+        var baseChannel = builder.GetChannel(KnownChannel.BaseColor);
+        var baseImgContent = baseChannel?.Texture?.PrimaryImage?.Content;
+        if (baseImgContent is null || baseImgContent.Value.IsEmpty) return false;
+
+        try
+        {
+            using var baseImg = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(baseImgContent.Value.Content.Span);
+            SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>? cmImg = null;
+            SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>? tamImg = null;
+            try
+            {
+                if (customMaskTex is not null)
+                {
+                    var cmPng = MaterialTextureConverter.Encode(new FMaterialTexture(customMaskTex), options);
+                    if (cmPng is { Length: > 0 })
+                        cmImg = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(cmPng);
+                }
+                if (techArtMaskTex is not null)
+                {
+                    var tamPng = MaterialTextureConverter.Encode(new FMaterialTexture(techArtMaskTex), options);
+                    if (tamPng is { Length: > 0 })
+                        tamImg = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(tamPng);
+                }
+                if (cmImg is null && tamImg is null) return false;
+
+                static Vector4 GetMaskVec(Dictionary<string, FLinearColor> vecs, string key, Vector4 fallback)
+                {
+                    if (vecs.TryGetValue(key, out var c))
+                        return new Vector4(c.R, c.G, c.B, c.A);
+                    return fallback;
+                }
+
+                static Vector3 LinearToSrgb(Vector4 c) => new(
+                    MathF.Pow(Math.Clamp(c.X, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(c.Y, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(c.Z, 0f, 1f), 1f / 2.2f)
+                );
+
+                static float SampleMask(SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32> img, int x, int y, int bw, int bh, Vector4 chMask)
+                {
+                    int mx = Math.Clamp((int)((long)x * img.Width / bw), 0, img.Width - 1);
+                    int my = Math.Clamp((int)((long)y * img.Height / bh), 0, img.Height - 1);
+                    var px = img[mx, my];
+                    float w = (px.R / 255f) * chMask.X
+                            + (px.G / 255f) * chMask.Y
+                            + (px.B / 255f) * chMask.Z
+                            + (px.A / 255f) * chMask.W;
+                    return Math.Clamp(w, 0f, 1f);
+                }
+
+                var priCh = GetMaskVec(hVec, "PrimaryMaskChannel", new Vector4(1f, 0f, 0f, 0f));
+                var secCh = GetMaskVec(hVec, "SecondaryMaskChannel", new Vector4(0f, 1f, 0f, 0f));
+                var terCh = GetMaskVec(hVec, "TertiaryMaskChannel", new Vector4(0f, 0f, 1f, 0f));
+                var cfCh = GetMaskVec(hVec, "ClothFuzzMaskChannel", new Vector4(0f, 1f, 0f, 0f));
+
+                var priRgb = primaryCol.HasValue ? LinearToSrgb(primaryCol.Value) : Vector3.One;
+                var secRgb = secondaryCol.HasValue ? LinearToSrgb(secondaryCol.Value) : Vector3.One;
+                var terRgb = tertiaryCol.HasValue ? LinearToSrgb(tertiaryCol.Value) : Vector3.One;
+                var cfRgb = clothFuzzCol.HasValue ? LinearToSrgb(clothFuzzCol.Value) : Vector3.One;
+
+                int bw = baseImg.Width;
+                int bh = baseImg.Height;
+                for (int y = 0; y < bh; y++)
+                {
+                    for (int x = 0; x < bw; x++)
+                    {
+                        var px = baseImg[x, y];
+                        var col = new Vector3(px.R / 255f, px.G / 255f, px.B / 255f);
+                        float lum = Math.Clamp(0.299f * col.X + 0.587f * col.Y + 0.114f * col.Z, 0.05f, 1f);
+                        // Brighten mid-grey base so tinted colors stay vibrant and faithful to UE5 lighting
+                        float shade = Math.Clamp(lum * 1.25f, 0.08f, 1.15f);
+
+                        if (cmImg is not null)
+                        {
+                            if (primaryCol.HasValue)
+                            {
+                                float w = SampleMask(cmImg, x, y, bw, bh, priCh);
+                                if (w > 0.02f) col = Vector3.Lerp(col, priRgb * shade, w);
+                            }
+                            if (secondaryCol.HasValue)
+                            {
+                                float w = SampleMask(cmImg, x, y, bw, bh, secCh);
+                                if (w > 0.02f) col = Vector3.Lerp(col, secRgb * shade, w);
+                            }
+                            if (tertiaryCol.HasValue)
+                            {
+                                float w = SampleMask(cmImg, x, y, bw, bh, terCh);
+                                if (w > 0.02f) col = Vector3.Lerp(col, terRgb * shade, w);
+                            }
+                        }
+                        if (tamImg is not null && clothFuzzCol.HasValue)
+                        {
+                            float w = SampleMask(tamImg, x, y, bw, bh, cfCh);
+                            if (w > 0.02f) col = Vector3.Lerp(col, cfRgb * shade, w);
+                        }
+
+                        baseImg[x, y] = new SixLabors.ImageSharp.PixelFormats.Rgba32(
+                            (byte)Math.Clamp(col.X * 255f, 0f, 255f),
+                            (byte)Math.Clamp(col.Y * 255f, 0f, 255f),
+                            (byte)Math.Clamp(col.Z * 255f, 0f, 255f),
+                            px.A
+                        );
+                    }
+                }
+
+                using var ms = new MemoryStream();
+                SixLabors.ImageSharp.ImageExtensions.SaveAsPng(baseImg, ms);
+                ImageBuilder tintedImg = ms.ToArray();
+                tintedImg.Name = $"{rawMat.Name}_Tinted";
+                builder.WithChannelImage(KnownChannel.BaseColor, tintedImg);
+                return true;
+            }
+            finally
+            {
+                cmImg?.Dispose();
+                tamImg?.Dispose();
+            }
+        }
+        catch
+        {
+            return false;
         }
     }
 
@@ -4397,6 +4926,30 @@ public static class Program
         return false;
     }
 
+    private static bool IsHiddenCullMaterial(UMaterialInterface? mat)
+    {
+        if (mat is null) return false;
+        UMaterialInterface? cur = mat;
+        var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        for (int d = 0; d < 4 && cur is not null; d++)
+        {
+            if (!visited.Add(cur.GetPathName())) break;
+            var n = cur.Name.ToLowerInvariant();
+            if (n.Contains("vertexcrunch")
+                || n == "m_empty" || n == "mi_empty"
+                || n.Contains("nullmaterial")
+                || n == "m_invisible" || n == "mi_invisible")
+                return true;
+            UMaterialInterface? next = null;
+            if (cur is UMaterialInstance mi && mi.Parent is not null)
+            {
+                try { mi.Parent.TryLoad<UMaterialInterface>(out next); } catch { }
+            }
+            cur = next;
+        }
+        return false;
+    }
+
     private static void PopulateMeshSections<TVertex>(
         IMeshBuilder<MaterialBuilder> builder,
         MeshLodDto<TVertex> lod,
@@ -4431,15 +4984,23 @@ public static class Program
                 materialCache
             );
 
-            UMaterialInterface? sectionRawMat = overrideMat;
-            if (sectionRawMat is null && slot?.Material is { } slotRef && !slotRef.IsNull)
+            UMaterialInterface? origSectionRawMat = overrideMat;
+            if (origSectionRawMat is null && slot?.Material is { } slotRef && !slotRef.IsNull)
             {
-                try { slotRef.TryLoad<UMaterialInterface>(out sectionRawMat); } catch { }
+                try { slotRef.TryLoad<UMaterialInterface>(out origSectionRawMat); } catch { }
             }
+            UMaterialInterface? sectionRawMat = origSectionRawMat;
             if (variantState is not null && sectionRawMat is not null)
             {
                 var swapped = variantState.TrySwapMaterial(sectionRawMat);
                 if (swapped is not null) sectionRawMat = swapped;
+            }
+
+            // Skip mesh sections intentionally hidden via Fortnite's VertexCrunch / Empty cull materials
+            // (used by 51+ Sidekicks & skins for Outfit:Off / Hat:Off / Feather:Off toggles!).
+            if (IsHiddenCullMaterial(sectionRawMat))
+            {
+                continue;
             }
 
             // If this head material uses UE5 2D Flipbook Face layers or 3D ToonFE vertex-color eyes,
@@ -4449,33 +5010,64 @@ public static class Program
                 TryBakeFlipbookFaceOntoMaterial(sectionRawMat, mat, lod, section, options);
             }
 
-            // Read ToonFE Hide Element 01..06 vertex-color expression filter so stacked hidden
-            // eye/eyebrow expression cards never clutter the default neutral pose!
+            // Read UE5 Hide Element 01..06 vertex-color filter (both base material params and
+            // VariantMaterialParams overrides such as Companion Outfit:Off / Beard:Off / Hat:Off).
             List<float>? hiddenBuckets = null;
             Vector3 hideMask = new Vector3(1f, 1f, 0f);
-            if (colors is not null && sectionRawMat is UMaterialInstanceConstant)
+            if (colors is not null && sectionRawMat is not null)
             {
                 var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
                 var hVec = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
                 var hScal = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
-                CollectMaterialInstanceChainParams(sectionRawMat, hTex, hVec, hScal);
+                if (sectionRawMat is UMaterialInstanceConstant)
+                {
+                    CollectMaterialInstanceChainParams(sectionRawMat, hTex, hVec, hScal);
+                }
+
+                bool hasExplicitVariantHide = false;
+                if (variantState is not null)
+                {
+                    void MergeVariantFloatParams(MaterialParamPatch? mp)
+                    {
+                        if (mp is null) return;
+                        foreach (var kv in mp.FloatParams)
+                        {
+                            hScal[kv.Key] = kv.Value;
+                            if (kv.Key.StartsWith("Hide Element", StringComparison.OrdinalIgnoreCase) && kv.Value >= 0.5f)
+                                hasExplicitVariantHide = true;
+                        }
+                    }
+                    MergeVariantFloatParams(variantState.TryGetParamPatch(origSectionRawMat));
+                    if (!ReferenceEquals(sectionRawMat, origSectionRawMat))
+                        MergeVariantFloatParams(variantState.TryGetParamPatch(sectionRawMat));
+                }
+
                 var candidateBuckets = BuildHiddenToonBuckets(hScal, hVec, out hideMask);
                 if (candidateBuckets.Count > 0)
                 {
-                    // Safety check: only enable filtering if at least 1 triangle survives
-                    int visibleCount = 0;
-                    for (int jf = 0; jf < section.NumFaces; jf++)
+                    if (hasExplicitVariantHide)
                     {
-                        var fi0 = lod.Indices[section.FirstIndex + jf * 3 + 0];
-                        var fi1 = lod.Indices[section.FirstIndex + jf * 3 + 1];
-                        var fi2 = lod.Indices[section.FirstIndex + jf * 3 + 2];
-                        if (!IsHiddenToonTriangle(colors[fi0], colors[fi1], colors[fi2], candidateBuckets, hideMask))
-                        {
-                            visibleCount++;
-                            break;
-                        }
+                        // Variant explicitly hides this element (e.g. Beard:Off, Outfit:Off, Hat:Off),
+                        // so hiding 100% of triangles in a dedicated accessory section is intentional!
+                        hiddenBuckets = candidateBuckets;
                     }
-                    if (visibleCount > 0) hiddenBuckets = candidateBuckets;
+                    else
+                    {
+                        // Base material safety check: only enable filtering if at least 1 triangle survives
+                        int visibleCount = 0;
+                        for (int jf = 0; jf < section.NumFaces; jf++)
+                        {
+                            var fi0 = lod.Indices[section.FirstIndex + jf * 3 + 0];
+                            var fi1 = lod.Indices[section.FirstIndex + jf * 3 + 1];
+                            var fi2 = lod.Indices[section.FirstIndex + jf * 3 + 2];
+                            if (!IsHiddenToonTriangle(colors[fi0], colors[fi1], colors[fi2], candidateBuckets, hideMask))
+                            {
+                                visibleCount++;
+                                break;
+                            }
+                        }
+                        if (visibleCount > 0) hiddenBuckets = candidateBuckets;
+                    }
                 }
             }
 
