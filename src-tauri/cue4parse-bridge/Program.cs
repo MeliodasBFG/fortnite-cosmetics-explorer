@@ -193,6 +193,7 @@ public static class Program
                 "export-gltf" => await HandleExportGltfAsync(req),
                 "export-audio" => HandleExportAudio(req),
                 "inspect-asset" => HandleInspectAsset(req),
+                "audit-companions" => HandleAuditCompanions(req),
                 _ => Fail($"unknown bridge command: {req.Command}")
             };
         }
@@ -1134,6 +1135,8 @@ public static class Program
         List<(string ClipName, UAnimationAsset Anim)>? companionExtraAnims = null;
         bool isCompanion = rootObj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
         bool isCharacter = rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase);
+        bool isGlider = rootObj.ExportType.Contains("Glider", StringComparison.OrdinalIgnoreCase);
+        JsonObject? gliderEffectsJson = null;
         if (isCharacter)
         {
             lobbyIdleAnim = ResolveSkinLobbyIdleAnimation(provider, rootObj);
@@ -1148,6 +1151,16 @@ public static class Program
             facialIdleAnim = ResolveDefaultFacialIdleAsset(provider);
             companionExtraAnims = ResolveCompanionExtraAnimations(provider, rootObj, lobbyIdleAnim, companionEmoteAnim);
         }
+        else if (isGlider)
+        {
+            var (gDeploy, gIdle, gClose) = ResolveGliderAnimations(provider, rootObj, parts);
+            lobbyIdleAnim = gIdle;
+            var gExtras = new List<(string ClipName, UAnimationAsset Anim)>();
+            if (gDeploy is not null) gExtras.Add(("GliderDeploy", gDeploy));
+            if (gClose is not null) gExtras.Add(("GliderClose", gClose));
+            if (gExtras.Count > 0) companionExtraAnims = gExtras;
+            gliderEffectsJson = ExtractGliderEffectsMetadata(provider, rootObj, parts);
+        }
 
         var meshErr = ExportMergedMeshPartsToGlb(
             provider,
@@ -1157,13 +1170,14 @@ public static class Program
             variantState,
             outGlbPath,
             lobbyIdleAnim,
-            isCompanion,
+            isCompanion || isGlider,
             companionBasePoseAnim,
             companionTailAnim,
             companionEmoteAnim,
             resolvedPoseAsset,
             facialIdleAnim,
-            companionExtraAnims);
+            companionExtraAnims,
+            gliderEffectsJson);
         if (meshErr is not null)
         {
             WriteJson(new { ok = false, error = meshErr });
@@ -3402,6 +3416,524 @@ public static class Program
     }
 
     /// <summary>
+    /// Resolves genuine Fortnite Glider skeletal animations (Deploy/Open, Glide/Idle, Close/Retract)
+    /// from AnimClass (*_Glider_AnimBP CDO AnimGraphNodes) and sibling animation folders,
+    /// strictly verifying skeleton bone compatibility so player animations are never misattached.
+    /// </summary>
+    private static (UAnimationAsset? DeployAnim, UAnimationAsset? IdleAnim, UAnimationAsset? CloseAnim) ResolveGliderAnimations(
+        DefaultFileProvider provider,
+        UObject gliderObj,
+        List<ResolvedMeshPart> parts)
+    {
+        var primarySkel = parts.FirstOrDefault(p => p.SkeletalMesh is not null)?.SkeletalMesh;
+        if (primarySkel is null) return (null, null, null);
+
+        var meshBones = new HashSet<string>(
+            primarySkel.ReferenceSkeleton?.FinalRefBoneInfo?.Select(b => b.Name.Text) ?? [],
+            StringComparer.OrdinalIgnoreCase);
+        if (meshBones.Count == 0) return (null, null, null);
+
+        var candidates = new List<(UAnimSequence Seq, int PriorityBonus)>();
+        var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        bool IsCompatibleGliderSeq(UAnimSequence seq)
+        {
+            var n = seq.Name.ToLowerInvariant();
+            if (n.Contains("_player") || n.Contains("player_") || n.StartsWith("cmm_") || n.StartsWith("cmf_")
+                || n.Contains("_male_") || n.Contains("_female_") || n.Contains("skydive_male") || n.Contains("skydive_female"))
+                return false;
+            try
+            {
+                if (seq.Skeleton is not null && !seq.Skeleton.IsNull && seq.Skeleton.TryLoad<USkeleton>(out var sk) && sk is not null)
+                {
+                    var skBones = sk.ReferenceSkeleton?.FinalRefBoneInfo?.Select(b => b.Name.Text) ?? [];
+                    int overlap = skBones.Count(b => meshBones.Contains(b));
+                    if (overlap >= 1) return true;
+                    return false;
+                }
+            }
+            catch { }
+            return true;
+        }
+
+        void AddCandidate(UObject? obj, int bonus)
+        {
+            if (obj is null) return;
+            UAnimSequence? seq = obj as UAnimSequence;
+            if (seq is null && obj is UAnimMontage mont)
+            {
+                seq = mont.SlotAnimTracks?
+                    .SelectMany(st => st.AnimTrack.AnimSegments)
+                    .Select(seg => seg.AnimReference?.Load<UAnimSequence>())
+                    .FirstOrDefault(s => s is not null);
+            }
+            if (seq is null) return;
+            var path = seq.GetPathName();
+            if (!seenPaths.Add(path)) return;
+            if (!IsCompatibleGliderSeq(seq)) return;
+            candidates.Add((seq, bonus));
+        }
+
+        void ScanPropsForAnims(List<FPropertyTag>? props, int bonus, int depth)
+        {
+            if (props is null || depth > 5) return;
+            foreach (var p in props)
+            {
+                var val = p.Tag?.GenericValue;
+                if (val is null) continue;
+                ScanValForAnims(val, bonus, depth);
+            }
+        }
+
+        void ScanValForAnims(object val, int bonus, int depth)
+        {
+            if (depth > 5) return;
+            if (val is FPackageIndex pi && !pi.IsNull)
+            {
+                var rName = pi.ResolvedObject?.Name.Text ?? "";
+                if (rName.Contains("AnimBP", StringComparison.OrdinalIgnoreCase)
+                    || rName.Contains("Skeleton", StringComparison.OrdinalIgnoreCase)
+                    || rName.Contains("Material", StringComparison.OrdinalIgnoreCase))
+                    return;
+                try
+                {
+                    if (pi.TryLoad(out var loaded) && loaded is UAnimSequence or UAnimMontage)
+                        AddCandidate(loaded, bonus);
+                }
+                catch { }
+            }
+            else if (val is FSoftObjectPath sp && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+            {
+                var pt = sp.AssetPathName.Text;
+                if (pt.Contains("/Animation/", StringComparison.OrdinalIgnoreCase)
+                    || pt.Contains("Glider", StringComparison.OrdinalIgnoreCase)
+                    || pt.Contains("Umbrella", StringComparison.OrdinalIgnoreCase))
+                {
+                    try
+                    {
+                        if (sp.TryLoad(out var loaded) && loaded is UAnimSequence or UAnimMontage)
+                            AddCandidate(loaded, bonus);
+                    }
+                    catch { }
+                }
+            }
+            else if (val is FInstancedStruct inst && inst.NonConstStruct is FStructFallback instFb)
+            {
+                ScanPropsForAnims(instFb.Properties, bonus, depth + 1);
+            }
+            else if (val is FInstancedStruct[] instArr)
+            {
+                foreach (var it in instArr)
+                    if (it.NonConstStruct is FStructFallback itFb)
+                        ScanPropsForAnims(itFb.Properties, bonus, depth + 1);
+            }
+            else if (val is FStructFallback fb)
+            {
+                ScanPropsForAnims(fb.Properties, bonus, depth + 1);
+            }
+            else if (val is FScriptStruct st && st.StructType is FStructFallback stFb)
+            {
+                ScanPropsForAnims(stFb.Properties, bonus, depth + 1);
+            }
+            else if (val is UScriptArray arr)
+            {
+                foreach (var elem in arr.Properties)
+                    if (elem.GenericValue is not null)
+                        ScanValForAnims(elem.GenericValue, bonus, depth + 1);
+            }
+            else if (val is UScriptMap map)
+            {
+                foreach (var kv in map.Properties)
+                {
+                    if (kv.Key?.GenericValue is not null)
+                        ScanValForAnims(kv.Key.GenericValue, bonus, depth + 1);
+                    if (kv.Value?.GenericValue is not null)
+                        ScanValForAnims(kv.Value.GenericValue, bonus, depth + 1);
+                }
+            }
+        }
+
+        // 1. Inspect AnimClass (*_Glider_AnimBP) CDO & package exports
+        string? animBpDir = null;
+        if (TryLoadReferencedObject<UObject>(gliderObj, "AnimClass", out var animBpObj) && animBpObj?.Owner is not null)
+        {
+            var animBpPath = animBpObj.Owner.Name.Replace('\\', '/');
+            int lastSlash = animBpPath.LastIndexOf('/');
+            if (lastSlash > 0) animBpDir = animBpPath[..lastSlash];
+
+            try
+            {
+                foreach (var exp in animBpObj.Owner.GetExports())
+                {
+                    ScanPropsForAnims(exp.Properties, 100, 0);
+                }
+            }
+            catch { }
+        }
+
+        // 2. Scan AnimClass folder, SkeletalMesh parent folder, AND /Skydive/ParaGlide/<stem>/ for glider UAnimSequence assets
+        var searchDirs = new List<(string Dir, int Bonus)>();
+        if (!string.IsNullOrWhiteSpace(animBpDir))
+        {
+            searchDirs.Add((animBpDir + "/", 80));
+        }
+        var skelPkgPath = primarySkel.Owner?.Name.Replace('\\', '/') ?? "";
+        int skSlash = skelPkgPath.LastIndexOf('/');
+        if (skSlash > 0)
+        {
+            var meshDir = skelPkgPath[..skSlash];
+            int parentSlash = meshDir.LastIndexOf('/');
+            var gliderRootDir = parentSlash > 0 ? meshDir[..parentSlash] : meshDir;
+            searchDirs.Add((gliderRootDir + "/", 50));
+        }
+
+        // Also match by glider / AnimBP / mesh stem inside /Skydive/ParaGlide/ (catches CombatDoll, Umbrella_Solo_Mark_II, etc.)
+        var stemTokens = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        void AddStem(string? raw)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            var s = raw.Replace("_Glider_AnimBP_C", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("_Glider_AnimBP", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("_AnimBP_C", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("_AnimBP", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("_Glider", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("Glider_", "", StringComparison.OrdinalIgnoreCase)
+                .Replace("Umbrella_", "", StringComparison.OrdinalIgnoreCase)
+                .Trim('_');
+            if (s.Length >= 4) stemTokens.Add(s);
+            var compact = s.Replace("_", "");
+            if (compact.Length >= 4) stemTokens.Add(compact);
+        }
+        AddStem(gliderObj.Name);
+        AddStem(primarySkel.Name);
+        if (animBpObj is not null) AddStem(animBpObj.Name);
+
+        var scannedFiles = new List<(string PkgPath, int Bonus)>();
+        foreach (var (dir, bonus) in searchDirs)
+        {
+            // Match either full path or relative suffix without mount root
+            var dirNorm = dir.TrimStart('/');
+            int firstSlash = dirNorm.IndexOf('/');
+            var dirTail = firstSlash > 0 ? dirNorm[firstSlash..] : "/" + dirNorm;
+            foreach (var k in provider.Files.Keys)
+            {
+                if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var kn = k.Replace('\\', '/');
+                if (!kn.Contains(dirTail, StringComparison.OrdinalIgnoreCase)) continue;
+                var fn = Path.GetFileNameWithoutExtension(kn).ToLowerInvariant();
+                if (fn.Contains("animbp") || fn.Contains("skeleton") || fn.Contains("physics")
+                    || fn.Contains("_player") || fn.Contains("player_") || fn.StartsWith("cmm_") || fn.StartsWith("cmf_")
+                    || fn.StartsWith("t_") || fn.StartsWith("mi_") || fn.StartsWith("m_") || fn.StartsWith("ns_"))
+                    continue;
+                if (fn.Contains("open") || fn.Contains("deploy") || fn.Contains("idle") || fn.Contains("glide")
+                    || fn.Contains("close") || fn.Contains("loop") || fn.Contains("hover") || fn.Contains("unfold")
+                    || fn.Contains("anim") || fn.Contains("fly") || fn.Contains("intro") || fn.Contains("into")
+                    || fn.Contains("frontend") || fn.Contains("start"))
+                {
+                    scannedFiles.Add((kn[..^7], bonus));
+                }
+            }
+        }
+        if (stemTokens.Count > 0)
+        {
+            foreach (var k in provider.Files.Keys)
+            {
+                if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var kn = k.Replace('\\', '/');
+                if (!kn.Contains("/ParaGlide/", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!stemTokens.Any(st => kn.Contains(st, StringComparison.OrdinalIgnoreCase))) continue;
+                var fn = Path.GetFileNameWithoutExtension(kn).ToLowerInvariant();
+                if (fn.Contains("animbp") || fn.Contains("animset") || fn.Contains("player")
+                    || fn.StartsWith("cmm_") || fn.StartsWith("cmf_") || fn.Contains("_male_") || fn.Contains("_female_"))
+                    continue;
+                if (fn.Contains("open") || fn.Contains("deploy") || fn.Contains("idle") || fn.Contains("glide")
+                    || fn.Contains("close") || fn.Contains("loop") || fn.Contains("unfold") || fn.Contains("intro")
+                    || fn.Contains("into") || fn.Contains("frontend"))
+                {
+                    scannedFiles.Add((kn[..^7], 75));
+                }
+            }
+        }
+
+        foreach (var (pkgPath, bonus) in scannedFiles.DistinctBy(x => x.PkgPath, StringComparer.OrdinalIgnoreCase).Take(32))
+        {
+            try
+            {
+                if (provider.TryLoadPackage(pkgPath, out var animPkg) && animPkg is not null)
+                {
+                    foreach (var exp in animPkg.GetExports())
+                    {
+                        if (exp is UAnimSequence or UAnimMontage)
+                            AddCandidate(exp, bonus);
+                    }
+                }
+            }
+            catch { }
+        }
+
+        UAnimSequence? bestDeploy = null;
+        int bestDeployScore = -1;
+        UAnimSequence? bestIdle = null;
+        int bestIdleScore = -1;
+        UAnimSequence? bestClose = null;
+        int bestCloseScore = -1;
+
+        foreach (var (seq, bonus) in candidates)
+        {
+            var fn = seq.Name.ToLowerInvariant();
+            bool isLeanOrDir = fn.Contains("lean_") || fn.Contains("_lean") || fn.Contains("turn_")
+                || fn.Contains("_turn") || fn.Contains("bank_") || fn.Contains("_left") || fn.Contains("_right")
+                || fn.Contains("_forward") || fn.Contains("_fwd") || fn.Contains("_back");
+            bool isPose = fn.Contains("_pose") || fn.EndsWith("pose");
+            bool isOpenIdle = fn.Contains("open_idle") || fn.Contains("open_loop") || fn.Contains("opened_idle");
+            bool isClosedToOpen = fn.Contains("closed_to_open") || fn.Contains("close_to_open") || fn.Contains("closed2open");
+            bool isOpenToClose = fn.Contains("open_to_close") || fn.Contains("open_to_closed") || fn.Contains("open2close");
+            bool isIntoDeploy = fn.Contains("_into") && !isLeanOrDir && !fn.Contains("_out");
+
+            // Deploy / Open (Fortnite gliders use *_Into_FrontEnd_*, *_FrontEnd_Into_*, *_Into_GLIDER, *_Closed_To_Open, *_Open, *_Deploy)
+            if (seq.SequenceLength >= 0.08f && !isPose
+                && (isIntoDeploy || isClosedToOpen || fn.Contains("open") || fn.Contains("deploy") || fn.Contains("unfold")
+                    || fn.Contains("expand") || fn.Contains("intro") || fn.Contains("activate"))
+                && !isOpenToClose && (isClosedToOpen || !fn.Contains("close")) && !isOpenIdle && !fn.Contains("loop"))
+            {
+                int sc = bonus + 40;
+                if (isIntoDeploy && fn.Contains("frontend")) sc += 70;
+                else if (isIntoDeploy) sc += 55;
+                else if (isClosedToOpen || fn.EndsWith("_open") || fn.Contains("glider_open") || fn.Contains("deploy")) sc += 40;
+                if (fn.Contains("to_idle") || fn.Contains("transition")) sc += 10;
+                if (fn.Contains("additive") || fn.Contains("_add") || fn.Contains("jitter")) sc -= 50;
+                if (sc > bestDeployScore) { bestDeployScore = sc; bestDeploy = seq; }
+            }
+
+            // Idle / Glide / Hover / FrontEnd_GLIDER
+            bool isFrontEndIdle = fn.Contains("frontend") && !isIntoDeploy && !fn.Contains("close") && !isPose;
+            if (seq.SequenceLength >= 0.08f && !isPose
+                && (fn.Contains("glide") || fn.Contains("idle") || fn.Contains("hover")
+                    || fn.Contains("loop") || fn.Contains("fly") || fn.Contains("open_idle") || isFrontEndIdle)
+                && !isIntoDeploy && !isClosedToOpen && !isOpenToClose && !fn.Contains("close") && !fn.Contains("deploy"))
+            {
+                int sc = bonus + 40;
+                if (fn.Contains("glide_frontend") || fn.Contains("frontend_glide")) sc += 65;
+                else if (isFrontEndIdle) sc += 55;
+                else if (fn.Contains("_glide_") || fn.EndsWith("_glide") || fn.EndsWith("_idle") || fn.Contains("glider_idle") || fn.Contains("open_idle")) sc += 40;
+                if (isLeanOrDir) sc -= 35;
+                if (fn.Contains("jitter") || fn.Contains("spinner") || fn.Contains("topspin")) sc -= 55;
+                if (fn.Contains("additive") || fn.Contains("_add")) sc -= 50;
+                if (sc > bestIdleScore) { bestIdleScore = sc; bestIdle = seq; }
+            }
+
+            // Close / Retract (excludes Closed_To_Open; prefers animated close over 1-frame closed pose)
+            if (seq.SequenceLength >= 0.02f
+                && (isOpenToClose || fn.Contains("close") || fn.Contains("retract") || fn.Contains("fold") || fn.Contains("collapse"))
+                && !isClosedToOpen)
+            {
+                int sc = bonus + 40;
+                if (seq.SequenceLength >= 0.15f) sc += 35;
+                if (fn.Contains("frontend")) sc += 15;
+                if (isOpenToClose || fn.EndsWith("_close")) sc += 25;
+                if (fn.Contains("additive") || fn.Contains("_add")) sc -= 40;
+                if (sc > bestCloseScore) { bestCloseScore = sc; bestClose = seq; }
+            }
+        }
+
+        if (Environment.GetEnvironmentVariable("FN_DEBUG_GLIDER") == "1")
+        {
+            Console.Error.WriteLine($"[GLIDER_DBG] {gliderObj.Name}: animBpDir={animBpDir} scanned={scannedFiles.Count} cands=[{string.Join(", ", candidates.Select(c => $"{c.Seq.Name}({c.Seq.SequenceLength:F2}s)"))}] -> deploy={bestDeploy?.Name} idle={bestIdle?.Name} close={bestClose?.Name}");
+        }
+
+        return (bestDeploy, bestIdle, bestClose);
+    }
+
+    /// <summary>
+    /// Extracts genuine Glider VFX metadata (TrailEffectDefinitions, Bits, and ParachutePrefabClass
+    /// Niagara/Cascade sockets, offsets, activation modes, effect archetypes, and color hints)
+    /// into glTF extras so the 3D viewer renders authentic deploy bursts and gliding trails for every glider.
+    /// </summary>
+    private static JsonObject ExtractGliderEffectsMetadata(
+        DefaultFileProvider provider,
+        UObject gliderObj,
+        List<ResolvedMeshPart> parts)
+    {
+        var effectsArr = new JsonArray();
+        var seenKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        var gliderType = "Glider";
+        if (gliderObj.TryGetValue(out FName gtName, "GliderType"))
+            gliderType = gtName.Text;
+        else if (gliderObj.Properties.FirstOrDefault(p => p.Name.Text.Equals("GliderType", StringComparison.OrdinalIgnoreCase))?.Tag?.GenericValue is { } gtObj)
+            gliderType = gtObj.ToString() ?? "Glider";
+
+        var primarySkel = parts.FirstOrDefault(p => p.SkeletalMesh is not null)?.SkeletalMesh;
+        var boneSet = new HashSet<string>(
+            primarySkel?.ReferenceSkeleton?.FinalRefBoneInfo?.Select(b => b.Name.Text) ?? [],
+            StringComparer.OrdinalIgnoreCase);
+
+        static string ClassifyGliderVfxArchetype(string effectName, string gliderName)
+        {
+            var s = (effectName + " " + gliderName).ToLowerInvariant();
+            if (s.Contains("lightning") || s.Contains("electric") || s.Contains("thunder") || s.Contains("volt") || s.Contains("shock") || s.Contains("bifrost") || s.Contains("asgard"))
+                return "lightning";
+            if (s.Contains("fire") || s.Contains("flame") || s.Contains("lava") || s.Contains("magma") || s.Contains("ember") || s.Contains("burn") || s.Contains("phoenix") || s.Contains("jet") || s.Contains("exhaust") || s.Contains("thruster") || s.Contains("rocket"))
+                return "fire";
+            if (s.Contains("ice") || s.Contains("frost") || s.Contains("snow") || s.Contains("winter") || s.Contains("crystal") || s.Contains("frozen"))
+                return "ice";
+            if (s.Contains("water") || s.Contains("slurp") || s.Contains("bubble") || s.Contains("splash") || s.Contains("wave") || s.Contains("ocean"))
+                return "water";
+            if (s.Contains("magic") || s.Contains("sparkle") || s.Contains("star") || s.Contains("galaxy") || s.Contains("cosmic") || s.Contains("nebula") || s.Contains("astral") || s.Contains("infinity") || s.Contains("rainbow"))
+                return "magic";
+            if (s.Contains("holo") || s.Contains("glitch") || s.Contains("cyber") || s.Contains("neon") || s.Contains("digital") || s.Contains("chroma") || s.Contains("laser"))
+                return "hologram";
+            if (s.Contains("petal") || s.Contains("leaf") || s.Contains("leaves") || s.Contains("feather") || s.Contains("confetti") || s.Contains("flower") || s.Contains("sakura") || s.Contains("wing"))
+                return "confetti";
+            if (s.Contains("smoke") || s.Contains("steam") || s.Contains("cloud") || s.Contains("dust") || s.Contains("fog") || s.Contains("mist") || s.Contains("dark") || s.Contains("shadow"))
+                return "smoke";
+            if (s.Contains("energy") || s.Contains("plasma") || s.Contains("rift") || s.Contains("pulse") || s.Contains("glow") || s.Contains("beam"))
+                return "energy";
+            return "wind";
+        }
+
+        string? TryExtractEffectColorHex(string assetPath)
+        {
+            if (string.IsNullOrWhiteSpace(assetPath)) return null;
+            try
+            {
+                var norm = NormalizeAssetObjectPath(assetPath);
+                if (!provider.TryLoadPackage(norm, out var pkg)) return null;
+                foreach (var exp in pkg.GetExports())
+                {
+                    foreach (var prop in exp.Properties)
+                    {
+                        var pn = prop.Name.Text.ToLowerInvariant();
+                        if (!pn.Contains("color") && !pn.Contains("tint") && !pn.Contains("emissive")) continue;
+                        if (prop.Tag?.GenericValue is FLinearColor lc)
+                        {
+                            float sum = lc.R + lc.G + lc.B;
+                            if (sum > 0.12f && !(lc.R > 0.96f && lc.G > 0.96f && lc.B > 0.96f))
+                            {
+                                float mx = MathF.Max(1f, MathF.Max(lc.R, MathF.Max(lc.G, lc.B)));
+                                int r = (int)Math.Clamp(MathF.Pow(Math.Clamp(lc.R / mx, 0f, 1f), 1f / 2.2f) * 255f, 0f, 255f);
+                                int g = (int)Math.Clamp(MathF.Pow(Math.Clamp(lc.G / mx, 0f, 1f), 1f / 2.2f) * 255f, 0f, 255f);
+                                int b = (int)Math.Clamp(MathF.Pow(Math.Clamp(lc.B / mx, 0f, 1f), 1f / 2.2f) * 255f, 0f, 255f);
+                                return $"#{r:X2}{g:X2}{b:X2}";
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+            return null;
+        }
+
+        void AddTrailStruct(FStructFallback fb)
+        {
+            string socket = "";
+            if (fb.TryGetValue(out FName sn1, "AttachSocketName")) socket = sn1.Text;
+            else if (fb.TryGetValue(out FName sn2, "SocketName")) socket = sn2.Text;
+            else if (fb.TryGetValue(out FName sn3, "BoneName")) socket = sn3.Text;
+
+            string effectPath = "";
+            foreach (var ek in new[] { "NiagaraSystem", "Effect", "ParticleSystem", "TrailEffect", "System" })
+            {
+                if (fb.TryGetValue(out FSoftObjectPath sp, ek) && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+                {
+                    effectPath = sp.AssetPathName.Text;
+                    break;
+                }
+                if (fb.TryGetValue(out FPackageIndex pi, ek) && !pi.IsNull && pi.ResolvedObject is not null)
+                {
+                    effectPath = pi.ResolvedObject.GetPathName();
+                    break;
+                }
+            }
+            if (string.IsNullOrWhiteSpace(effectPath) && string.IsNullOrWhiteSpace(socket)) return;
+
+            var effectName = string.IsNullOrWhiteSpace(effectPath)
+                ? gliderObj.Name
+                : Path.GetFileNameWithoutExtension(NormalizeAssetObjectPath(effectPath).Replace('\\', '/'));
+
+            string activation = "always";
+            var actProp = fb.Properties.FirstOrDefault(p => p.Name.Text.Contains("Activation", StringComparison.OrdinalIgnoreCase))?.Tag?.GenericValue?.ToString() ?? "";
+            if (actProp.Contains("Deploy", StringComparison.OrdinalIgnoreCase) || actProp.Contains("Open", StringComparison.OrdinalIgnoreCase))
+                activation = "deploy";
+            else if (actProp.Contains("Glide", StringComparison.OrdinalIgnoreCase) || actProp.Contains("Thrust", StringComparison.OrdinalIgnoreCase))
+                activation = "glide";
+
+            float ox = 0f, oy = 0f, oz = 0f;
+            if (fb.TryGetValue(out FVector locOff, "LocalLocationOffset"))
+            {
+                // Convert UE cm (X=fwd, Y=right, Z=up) -> glTF meters
+                ox = MathF.Round(locOff.X * 0.01f, 3);
+                oy = MathF.Round(locOff.Z * 0.01f, 3);
+                oz = MathF.Round(locOff.Y * 0.01f, 3);
+            }
+
+            float scale = 1f;
+            if (fb.TryGetValue(out FVector sclVec, "LocalScale"))
+            {
+                float avg = (MathF.Abs(sclVec.X) + MathF.Abs(sclVec.Y) + MathF.Abs(sclVec.Z)) / 3f;
+                if (avg > 0.05f && avg < 20f) scale = MathF.Round(avg, 2);
+            }
+
+            var dedupKey = $"{socket}|{effectName}";
+            if (!seenKeys.Add(dedupKey)) return;
+
+            var archetype = ClassifyGliderVfxArchetype(effectName, gliderObj.Name);
+            var colorHex = TryExtractEffectColorHex(effectPath);
+
+            effectsArr.Add(new JsonObject
+            {
+                ["socket"] = socket,
+                ["socketExists"] = !string.IsNullOrWhiteSpace(socket) && boneSet.Contains(socket),
+                ["effectName"] = effectName,
+                ["activation"] = activation,
+                ["archetype"] = archetype,
+                ["color"] = colorHex,
+                ["offset"] = new JsonArray(ox, oy, oz),
+                ["scale"] = scale
+            });
+        }
+
+        // 1. TrailEffectDefinitions on AthenaGliderItemDefinition
+        if (gliderObj.TryGetValue(out FStructFallback[] trailDefs, "TrailEffectDefinitions") && trailDefs is not null)
+        {
+            foreach (var td in trailDefs) AddTrailStruct(td);
+        }
+
+        // 2. Legacy TrailEffect / TrailEffect2 / DeployEffect properties
+        foreach (var legacyProp in new[] { "TrailEffect", "TrailEffect2", "TrailEffectNiagara", "TrailEffectNiagara2", "DeployEffect" })
+        {
+            if (gliderObj.TryGetValue(out FSoftObjectPath lsp, legacyProp) && !string.IsNullOrWhiteSpace(lsp.AssetPathName.Text))
+            {
+                var efName = Path.GetFileNameWithoutExtension(NormalizeAssetObjectPath(lsp.AssetPathName.Text).Replace('\\', '/'));
+                if (seenKeys.Add($"|{efName}"))
+                {
+                    effectsArr.Add(new JsonObject
+                    {
+                        ["socket"] = "",
+                        ["socketExists"] = false,
+                        ["effectName"] = efName,
+                        ["activation"] = legacyProp.Contains("Deploy", StringComparison.OrdinalIgnoreCase) ? "deploy" : "always",
+                        ["archetype"] = ClassifyGliderVfxArchetype(efName, gliderObj.Name),
+                        ["color"] = TryExtractEffectColorHex(lsp.AssetPathName.Text),
+                        ["offset"] = new JsonArray(0f, 0f, 0f),
+                        ["scale"] = 1f
+                    });
+                }
+            }
+        }
+
+        return new JsonObject
+        {
+            ["version"] = 1,
+            ["gliderType"] = gliderType,
+            ["archetype"] = effectsArr.Count > 0
+                ? effectsArr[0]?["archetype"]?.GetValue<string>() ?? ClassifyGliderVfxArchetype("", gliderObj.Name)
+                : ClassifyGliderVfxArchetype("", gliderObj.Name),
+            ["effects"] = effectsArr
+        };
+    }
+
+    /// <summary>
     /// Builds ONE self-contained binary `.glb` merging all skeletal/static parts of a cosmetic
     /// onto a unified skeleton hierarchy with per-part MaterialOverrides, VariantMaterials,
     /// VariantMaterialParams, embedded PBR textures, UPoseAsset facial animations, and VFX/eye curves.
@@ -3420,7 +3952,8 @@ public static class Program
         UAnimationAsset? companionEmoteAnim = null,
         PoseAssetData? poseAsset = null,
         UAnimationAsset? facialIdleAnim = null,
-        List<(string ClipName, UAnimationAsset Anim)>? companionExtraAnims = null)
+        List<(string ClipName, UAnimationAsset Anim)>? companionExtraAnims = null,
+        JsonObject? gliderEffectsJson = null)
     {
         var options = new ExportOptions(
             meshFormat: EMeshFormat.Gltf2,
@@ -3751,6 +4284,11 @@ public static class Program
                     fallbackFaceLoopDur: 0f,
                     allowAnimatedAttachBones: true);
             }
+        }
+
+        if (gliderEffectsJson is not null)
+        {
+            sceneExtras["gliderEffects"] = gliderEffectsJson;
         }
 
         // For Skins (non-companion), embed compact per-skin UPoseAsset facial deltas in scene.extras.skinFacePoses
@@ -6411,10 +6949,161 @@ public static class Program
         );
     }
 
+    private static (int Rows, int Cols) DetectFlipbookGridDimensions(Image<Rgba32> img, int defaultSize, bool treatWhiteAsBg, bool treatBlackAsBg)
+    {
+        int w = img.Width;
+        int h = img.Height;
+        if (w < 64 || h < 64) return (defaultSize, defaultSize);
+
+        float PixelOpacity(Rgba32 p)
+        {
+            if (treatWhiteAsBg) return 255f - Math.Min(p.R, Math.Min(p.G, p.B));
+            if (treatBlackAsBg) return Math.Max(p.R, Math.Max(p.G, p.B));
+            return p.A;
+        }
+
+        int DetectAxis(int length, bool horizontal)
+        {
+            int bestN = defaultSize;
+            double bestAvg = double.MaxValue;
+            foreach (int n in new[] { 4, 3, 2 })
+            {
+                double sum = 0;
+                int samples = 0;
+                for (int k = 1; k < n; k++)
+                {
+                    int g = Math.Clamp((int)(length * (k / (double)n)), 0, length - 1);
+                    int otherLen = horizontal ? h : w;
+                    for (int s = 0; s < otherLen; s += 4)
+                    {
+                        var p = horizontal ? img[g, s] : img[s, g];
+                        sum += PixelOpacity(p);
+                        samples++;
+                    }
+                }
+                double avg = samples > 0 ? sum / samples : 255.0;
+                if (avg < 3.0) return n;
+                if (avg < bestAvg) { bestAvg = avg; bestN = n; }
+            }
+            return bestN;
+        }
+
+        int cols = DetectAxis(w, horizontal: true);
+        int rows = DetectAxis(h, horizontal: false);
+        // Paired-eye square sheets have a vertical gap down x = w/2 (between L & R eyes of middle column),
+        // which can fool the horizontal detector into returning cols=2 on a 3x3 sheet (e.g. BirthMitten).
+        if (w == h && cols < rows) cols = rows;
+        return (rows, cols);
+    }
+
+    private static bool IsPairedEyeFlipbookCell(
+        Image<Rgba32> sheet,
+        int rows,
+        int cols,
+        int cellIdx,
+        bool treatWhiteAsBg,
+        bool treatBlackAsBg)
+    {
+        int col = cellIdx % Math.Max(1, cols);
+        int row = (cellIdx / Math.Max(1, cols)) % Math.Max(1, rows);
+        int cw = Math.Max(1, sheet.Width / Math.Max(1, cols));
+        int ch = Math.Max(1, sheet.Height / Math.Max(1, rows));
+        int ox = col * cw;
+        int oy = row * ch;
+
+        float PixOp(Rgba32 p)
+        {
+            if (treatWhiteAsBg) return (255f - Math.Min(p.R, Math.Min(p.G, p.B))) / 255f;
+            if (treatBlackAsBg) return Math.Max(p.R, Math.Max(p.G, p.B)) / 255f;
+            return p.A / 255f;
+        }
+
+        int leftHits = 0, midHits = 0, rightHits = 0;
+        int stepX = Math.Max(1, cw / 48);
+        int stepY = Math.Max(1, ch / 48);
+        for (int y = 0; y < ch; y += stepY)
+        {
+            for (int x = 0; x < cw; x += stepX)
+            {
+                float op = PixOp(sheet[Math.Min(ox + x, sheet.Width - 1), Math.Min(oy + y, sheet.Height - 1)]);
+                if (op < 0.25f) continue;
+                float nx = (x + 0.5f) / cw;
+                if (nx < 0.43f) leftHits++;
+                else if (nx > 0.57f) rightHits++;
+                else midHits++;
+            }
+        }
+        return leftHits >= 6 && rightHits >= 6 && midHits < Math.Min(leftHits, rightHits) * 0.25f;
+    }
+
+    private static float MeasureCellCoverage(
+        Image<Rgba32> sheet,
+        int rows,
+        int cols,
+        int cellIdx,
+        bool treatWhiteAsBg,
+        bool treatBlackAsBg)
+    {
+        int col = cellIdx % Math.Max(1, cols);
+        int row = (cellIdx / Math.Max(1, cols)) % Math.Max(1, rows);
+        int cw = Math.Max(1, sheet.Width / Math.Max(1, cols));
+        int ch = Math.Max(1, sheet.Height / Math.Max(1, rows));
+        int ox = col * cw;
+        int oy = row * ch;
+        int hits = 0, total = 0;
+        int stepX = Math.Max(1, cw / 32);
+        int stepY = Math.Max(1, ch / 32);
+        for (int y = 0; y < ch; y += stepY)
+        {
+            for (int x = 0; x < cw; x += stepX)
+            {
+                var p = sheet[Math.Min(ox + x, sheet.Width - 1), Math.Min(oy + y, sheet.Height - 1)];
+                float op = treatWhiteAsBg ? (255f - Math.Min(p.R, Math.Min(p.G, p.B))) / 255f
+                    : treatBlackAsBg ? Math.Max(p.R, Math.Max(p.G, p.B)) / 255f
+                    : p.A / 255f;
+                if (op > 0.22f) hits++;
+                total++;
+            }
+        }
+        return total > 0 ? hits / (float)total : 0f;
+    }
+
+    private static void ClassifySheetBackground(Image<Rgba32> img, out bool treatWhiteAsBg, out bool treatBlackAsBg)
+    {
+        treatWhiteAsBg = false;
+        treatBlackAsBg = false;
+        // Check if image actually uses an alpha channel (sample border & interior)
+        int minAlpha = 255;
+        int stepX = Math.Max(1, img.Width / 24);
+        int stepY = Math.Max(1, img.Height / 24);
+        for (int y = 0; y < img.Height; y += stepY)
+        {
+            for (int x = 0; x < img.Width; x += stepX)
+            {
+                if (img[x, y].A < minAlpha) minAlpha = img[x, y].A;
+            }
+        }
+        if (minAlpha < 235) return; // Has genuine alpha transparency!
+
+        // Opaque sheet: check four corners to detect white-background vs black-background additive sheets
+        Rgba32[] corners =
+        [
+            img[0, 0],
+            img[img.Width - 1, 0],
+            img[0, img.Height - 1],
+            img[img.Width - 1, img.Height - 1],
+        ];
+        float avgCornerLum = corners.Average(c => (0.299f * c.R + 0.587f * c.G + 0.114f * c.B) / 255f);
+        if (avgCornerLum > 0.90f) treatWhiteAsBg = true;
+        else if (avgCornerLum < 0.08f) treatBlackAsBg = true;
+    }
+
     /// <summary>
-    /// Bakes Fortnite UE5 2D Flipbook Face layers (Eyes + Pupil chroma-key + Brows + Mouth on UV1)
-    /// directly onto the head's Color_Lit_Map (UV0) by rasterizing every triangle's UV0 -> UV1 mapping.
-    /// Fixes blank faces on cel-shaded cartoon/anime skins (Alastor, Charlie Morningstar, Vaggie, etc.).
+    /// Bakes Fortnite UE5 2D Flipbook Face layers (both legacy FB_* and UE5 Companion Flipbook.*),
+    /// 2-eye UV1 PupilMaps (EyeAnimation.PupilMap / PupilMap / procedural SDF pupils),
+    /// and 3D ToonFE vertex-color eyes directly onto BaseColor (UV0) using exact triangle UV0->UV1 mapping.
+    /// Fixes blank faces/eyes on both cartoon skins (Alastor, Charlie, Vaggie) and ALL Sidekick/Pet shaders
+    /// (Elf on the Shelf, Tails, Squanchy, Chopper, Morgana, PAC-MAN, Boba, RoboKitty, Rigby, Towelie, etc.).
     /// </summary>
     private static void TryBakeFlipbookFaceOntoMaterial<TVertex>(
         UMaterialInterface? rawMat,
@@ -6425,6 +7114,12 @@ public static class Program
     {
         if (rawMat is not UMaterialInstanceConstant || lod.ExtraUvs.Length == 0) return;
 
+        // Avoid re-baking the same cached MaterialBuilder twice
+        var existingImg = matBuilder.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage;
+        if (existingImg is not null && existingImg.Name is { } en
+            && (en.EndsWith("_BakedFace", StringComparison.Ordinal) || en.EndsWith("_BakedEye", StringComparison.Ordinal)))
+            return;
+
         try
         {
             var texParams = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
@@ -6432,15 +7127,111 @@ public static class Program
             var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
             CollectMaterialInstanceChainParams(rawMat, texParams, vecParams, scalarParams);
 
-            texParams.TryGetValue("FB_EyeFlipbookTexture", out var eyeTex);
-            texParams.TryGetValue("FB_BrowTexture", out var browTex);
-            texParams.TryGetValue("FB_MouthFlipbookTexture", out var mouthTex);
-            texParams.TryGetValue("PupilMap", out var pupilTex);
+            bool isDotFlipbookEye = false;
+            UTexture? eyeTex = null;
+            if (texParams.TryGetValue("FB_EyeFlipbookTexture", out var fbEyeTex))
+            {
+                eyeTex = fbEyeTex;
+            }
+            else if (texParams.TryGetValue("Flipbook.EyesTexture", out var dotEyeTex))
+            {
+                eyeTex = dotEyeTex;
+                isDotFlipbookEye = true;
+            }
+            else if (texParams.TryGetValue("Flipbook", out var genericFbTex))
+            {
+                eyeTex = genericFbTex;
+                isDotFlipbookEye = true;
+            }
 
-            // Load base head color image (prefer Color_Lit_Map, fallback to existing BaseColor image)
+            bool isDotFlipbookBrow = false;
+            UTexture? browTex = null;
+            if (texParams.TryGetValue("FB_BrowTexture", out var fbBrowTex))
+            {
+                browTex = fbBrowTex;
+            }
+            else if (texParams.TryGetValue("Flipbook.BrowsTexture", out var dotBrowTex))
+            {
+                // Skip if BrowsTexture reuses EyesTexture (e.g. TapiTime) or uses LocalPosition projection (e.g. PrankCarbon)
+                bool usesLocalPosBrows = scalarParams.ContainsKey("Flipbook.BrowsLocalPositionGlobalScale");
+                if (!usesLocalPosBrows && (eyeTex is null || !dotBrowTex.Name.Equals(eyeTex.Name, StringComparison.OrdinalIgnoreCase)))
+                {
+                    browTex = dotBrowTex;
+                    isDotFlipbookBrow = true;
+                }
+            }
+
+            bool isDotFlipbookMouth = false;
+            UTexture? mouthTex = null;
+            if (texParams.TryGetValue("FB_MouthFlipbookTexture", out var fbMouthTex))
+            {
+                mouthTex = fbMouthTex;
+            }
+            else if (texParams.TryGetValue("Flipbook.MouthTexture", out var dotMouthTex))
+            {
+                mouthTex = dotMouthTex;
+                isDotFlipbookMouth = true;
+            }
+
+            UTexture? pupilTex = null;
+            bool hasEyeAnimPupil = false;
+            if (texParams.TryGetValue("EyeAnimation.PupilMap", out var eaPupil))
+            {
+                pupilTex = eaPupil;
+                hasEyeAnimPupil = true;
+            }
+            else if (texParams.TryGetValue("PupilMap", out var stdPupil))
+            {
+                pupilTex = stdPupil;
+            }
+
+            UTexture? eyeMaskTex = null;
+            if (texParams.TryGetValue("EyeAnimation.EyeMask", out var eaMask) && !eaMask.Name.Contains("WhiteMask", StringComparison.OrdinalIgnoreCase))
+                eyeMaskTex = eaMask;
+            else if (texParams.TryGetValue("EyeMask", out var emTex) && !emTex.Name.Contains("WhiteMask", StringComparison.OrdinalIgnoreCase))
+                eyeMaskTex = emTex;
+            else if (hasEyeAnimPupil && texParams.TryGetValue("FX2", out var fx2Mask))
+                eyeMaskTex = fx2Mask;
+
             bool hasEyeballColor = vecParams.TryGetValue("Eyeball_Color", out var eyeballLin);
             bool hasPupilColor = vecParams.TryGetValue("Pupil_Color", out var pupilLin);
-            if (eyeTex is null && mouthTex is null && browTex is null && !hasEyeballColor) return;
+            bool hasProceduralUv1PupilParams = !hasEyeballColor && eyeTex is null
+                && (scalarParams.ContainsKey("PupilMap_Scale")
+                    || scalarParams.ContainsKey("EyeAnimation.PupilMap_Scale")
+                    || scalarParams.ContainsKey("Pupil_DF_LineHardness"));
+
+            // Check UV1 tile layout on this section (detects 2-eye UV1 tiles u0_v0 + u1_v0, plus u2_v0 mouth tile!)
+            var extraUv1 = lod.ExtraUvs[0];
+            int countTile0 = 0, countTile1 = 0, countTile2 = 0;
+            for (int f = 0; f < section.NumFaces; f++)
+            {
+                int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+                var e0 = (Vector2)extraUv1[i0];
+                var e1 = (Vector2)extraUv1[i1];
+                var e2 = (Vector2)extraUv1[i2];
+                float avgU = (e0.X + e1.X + e2.X) / 3f;
+                float avgV = (e0.Y + e1.Y + e2.Y) / 3f;
+                if (avgV < -0.02f || avgV > 1.02f) continue;
+                if (MathF.Abs(avgU) < 0.002f && MathF.Abs(avgV) < 0.002f) continue;
+                if (avgU >= 0f && avgU < 1.0f) countTile0++;
+                else if (avgU >= 1.0f && avgU < 2.0f) countTile1++;
+                else if (avgU >= 2.0f && avgU < 3.0f) countTile2++;
+            }
+
+            bool hasTwoEyeTiles = countTile0 >= 12 && countTile1 >= 12;
+            // When two eye tiles exist (u0_v0 + u1_v0) AND EyeAnimation.PupilMap is set, Flipbook.EyesTexture
+            // is an alternate emote eye override (e.g. TrotUdon), NOT a base face overlay!
+            bool bakeTwoTilePupils = hasTwoEyeTiles && (pupilTex is not null || hasProceduralUv1PupilParams);
+            if (bakeTwoTilePupils && isDotFlipbookEye)
+            {
+                eyeTex = null;
+                isDotFlipbookEye = false;
+            }
+
+            if (eyeTex is null && mouthTex is null && browTex is null && !hasEyeballColor && !bakeTwoTilePupils)
+                return;
 
             byte[]? basePng = null;
             if (texParams.TryGetValue("Color_Lit_Map", out var litTex))
@@ -6468,40 +7259,91 @@ public static class Program
             }
 
             using var baseImg = SixLabors.ImageSharp.Image.Load<Rgba32>(basePng);
+            // Upscale tiny solid base textures (e.g. RoboKitty 8x8 T_SimpleBlack) so baked flipbook face is crisp!
+            bool isRoboScreen = texParams.ContainsKey("Flipbook") && !texParams.ContainsKey("Flipbook.EyesTexture");
+            if (baseImg.Width < 512 || baseImg.Height < 512)
+            {
+                baseImg.Mutate(x => x.Resize(512, 512));
+                if (isRoboScreen)
+                {
+                    // T_SimpleBlack can decode with transparent alpha in CUE4Parse; fill opaque glossy black visor screen
+                    for (int py = 0; py < baseImg.Height; py++)
+                        for (int px = 0; px < baseImg.Width; px++)
+                            baseImg[px, py] = new Rgba32(8, 10, 14, 255);
+                }
+            }
+
             using var eyeImg = DecodeTex(eyeTex, options);
             using var browImg = DecodeTex(browTex, options);
             using var mouthImg = DecodeTex(mouthTex, options);
             using var pupilImg = DecodeTex(pupilTex, options);
-
-            // 1. Build crisp 1024x1024 UV1 face overlay
-            const int Uv1Size = 1024;
-            using var faceUv1 = new Image<Rgba32>(Uv1Size, Uv1Size);
+            using var eyeMaskImg = DecodeTex(eyeMaskTex, options);
 
             float GetS(string k, float def) => scalarParams.TryGetValue(k, out var v) && float.IsFinite(v) ? v : def;
 
-            void StampCell(
+            bool hasEmissiveFlipbook = (GetS("Flipbook.ApplyEmissive", 0f) > 0.5f || vecParams.ContainsKey("FlipbookTint"))
+                && eyeImg is not null;
+            Vector3 emissiveTintSrgb = Vector3.One;
+            if (vecParams.TryGetValue("FlipbookTint", out var fbTintRaw))
+            {
+                float maxC = MathF.Max(1f, MathF.Max(fbTintRaw.R, MathF.Max(fbTintRaw.G, fbTintRaw.B)));
+                emissiveTintSrgb = new Vector3(
+                    MathF.Pow(Math.Clamp(fbTintRaw.R / maxC, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(fbTintRaw.G / maxC, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(fbTintRaw.B / maxC, 0f, 1f), 1f / 2.2f)
+                );
+            }
+            else if (vecParams.TryGetValue("EyeTintColor", out var eyeTintRaw))
+            {
+                emissiveTintSrgb = new Vector3(
+                    MathF.Pow(Math.Clamp(eyeTintRaw.R, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(eyeTintRaw.G, 0f, 1f), 1f / 2.2f),
+                    MathF.Pow(Math.Clamp(eyeTintRaw.B, 0f, 1f), 1f / 2.2f)
+                );
+            }
+
+            // 1. Build crisp 1024x1024 UV1 face overlay (and separate u2_v0 mouth overlay when mouth lives on tile 2!)
+            const int Uv1Size = 1024;
+            using var faceUv1 = new Image<Rgba32>(Uv1Size, Uv1Size);
+            using var mouthTile2Uv1 = (countTile2 >= 12 && mouthImg is not null) ? new Image<Rgba32>(Uv1Size, Uv1Size) : null;
+            bool hasFaceOverlay = false;
+
+            void StampCellEx(
+                Image<Rgba32> targetCanvas,
                 Image<Rgba32> sheet,
-                int gridN,
+                int rows,
+                int cols,
+                int cellIdx,
                 float uCenter,
                 float vCenter,
                 float spanU,
                 float spanV,
                 bool mirrorX,
+                bool flipY,
+                bool treatWhiteAsBg,
+                bool treatBlackAsBg,
+                Vector3? additiveTint = null,
                 Image<Rgba32>? chromaPupil = null)
             {
-                int cw = Math.Max(1, sheet.Width / gridN);
-                int ch = Math.Max(1, sheet.Height / gridN);
+                rows = Math.Max(1, rows);
+                cols = Math.Max(1, cols);
+                int cCol = cellIdx % cols;
+                int cRow = (cellIdx / cols) % rows;
+                int cw = Math.Max(1, sheet.Width / cols);
+                int ch = Math.Max(1, sheet.Height / rows);
 
-                // Pre-scan bright green sclera mask bbox in cell (0,0) when replacing with PupilMap
+                // Pre-scan bright green sclera mask bbox in cell when replacing with PupilMap
                 float gcx = 0.5f, gcy = 0.5f, gw = 0.25f, gh = 0.25f;
                 if (chromaPupil is not null)
                 {
                     int minGx = cw, maxGx = 0, minGy = ch, maxGy = 0;
+                    int ox = cCol * cw;
+                    int oy = cRow * ch;
                     for (int y = 0; y < ch; y++)
                     {
                         for (int x = 0; x < cw; x++)
                         {
-                            var px = sheet[x, y];
+                            var px = sheet[Math.Min(ox + x, sheet.Width - 1), Math.Min(oy + y, sheet.Height - 1)];
                             if (px.A > 128 && px.G > 140 && px.G > px.R * 1.4f && px.G > px.B * 1.4f)
                             {
                                 if (x < minGx) minGx = x;
@@ -6529,6 +7371,7 @@ public static class Program
                 {
                     float v = (py + 0.5f) / Uv1Size;
                     float localV = (v - vCenter) / MathF.Max(spanV, 0.01f) + 0.5f;
+                    if (flipY) localV = 1f - localV;
                     if (localV < 0f || localV > 1f) continue;
 
                     for (int px = xStart; px <= xEnd; px++)
@@ -6538,9 +7381,36 @@ public static class Program
                         if (mirrorX) localU = 1f - localU;
                         if (localU < 0f || localU > 1f) continue;
 
-                        float sheetU = localU / gridN;
-                        float sheetV = localV / gridN;
+                        float sheetU = (cCol + localU) / cols;
+                        float sheetV = (cRow + localV) / rows;
                         var sampled = SampleBilinear(sheet, sheetU, sheetV);
+
+                        if (treatWhiteAsBg)
+                        {
+                            float minRgb = Math.Min(sampled.R, Math.Min(sampled.G, sampled.B)) / 255f;
+                            byte a = (byte)Math.Clamp((1f - minRgb) * 2.5f * 255f, 0f, 255f);
+                            sampled = new Rgba32(sampled.R, sampled.G, sampled.B, a);
+                        }
+                        else if (treatBlackAsBg)
+                        {
+                            float maxRgb = Math.Max(sampled.R, Math.Max(sampled.G, sampled.B)) / 255f;
+                            byte a = (byte)Math.Clamp(maxRgb * 255f, 0f, 255f);
+                            if (additiveTint.HasValue)
+                            {
+                                var t = additiveTint.Value;
+                                sampled = new Rgba32(
+                                    (byte)Math.Clamp(maxRgb * t.X * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(maxRgb * t.Y * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(maxRgb * t.Z * 255f, 0f, 255f),
+                                    a
+                                );
+                            }
+                            else
+                            {
+                                sampled = new Rgba32(sampled.R, sampled.G, sampled.B, a);
+                            }
+                        }
+
                         if (sampled.A < 8) continue;
 
                         // Replace green sclera chroma-key with PupilMap!
@@ -6556,56 +7426,221 @@ public static class Program
                             sampled = new Rgba32(pCol.R, pCol.G, pCol.B, sampled.A);
                         }
 
-                        faceUv1[px, py] = AlphaBlend(faceUv1[px, py], sampled);
+                        targetCanvas[px, py] = AlphaBlend(targetCanvas[px, py], sampled);
                     }
                 }
             }
 
             if (eyeImg is not null)
             {
-                int eyeN = DetectFlipbookGridSize(eyeImg, 3);
-                float eyeOffX = MathF.Max(GetS("FB_EyeUVOffsetX", 0.17f), 0.185f);
-                float eyeOffY = GetS("FB_EyeUVOffsetY", 0.03f);
-                float eyeS = MathF.Max(0.25f, GetS("FB_EyeUVScale", 0.90f));
-                float eyeSX = MathF.Max(0.25f, GetS("FB_EyeUVScaleX", 1.0f));
-                float eyeSY = MathF.Max(0.25f, GetS("FB_EyeUVScaleY", 1.0f));
-                float spanU = Math.Clamp(0.46f / (eyeS * eyeSX), 0.24f, 0.62f);
-                float spanV = Math.Clamp(0.50f / (eyeS * eyeSY), 0.26f, 0.64f);
-                StampCell(eyeImg, eyeN, 0.5f - eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: false, pupilImg);
-                StampCell(eyeImg, eyeN, 0.5f + eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: true, pupilImg);
+                ClassifySheetBackground(eyeImg, out bool wBg, out bool bBg);
+                var (detRows, detCols) = DetectFlipbookGridDimensions(eyeImg, 3, wBg, bBg);
+                int eyeRows = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesRowCount" : "FB_EyeRowCount", detRows));
+                int eyeCols = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesColumnCount" : "FB_EyeColumnCount", detCols));
+                eyeRows = Math.Clamp(eyeRows, 1, 8);
+                eyeCols = Math.Clamp(eyeCols, 1, 8);
+
+                int defaultEyeCell = 0;
+                if (vecParams.TryGetValue(isDotFlipbookEye ? "Flipbook.EyesRemap_0-3" : "FB_EyeRemap_0-3", out var eyeRemap))
+                    defaultEyeCell = Math.Clamp((int)MathF.Round(eyeRemap.R), 0, eyeRows * eyeCols - 1);
+
+                // If default cell is empty OR pure-white sclera without pupils when Pupil_Color is expected (e.g. Towelie!),
+                // pick the first cell that contains genuine dark pupil pixels (e.g. Towelie cell 4: iconic purple lids + black pupils)!
+                bool CellHasDarkPupils(int ci)
+                {
+                    int cCol = ci % Math.Max(1, eyeCols);
+                    int cRow = (ci / Math.Max(1, eyeCols)) % Math.Max(1, eyeRows);
+                    int cw = Math.Max(1, eyeImg.Width / Math.Max(1, eyeCols));
+                    int ch = Math.Max(1, eyeImg.Height / Math.Max(1, eyeRows));
+                    int ox = cCol * cw, oy = cRow * ch;
+                    int dark = 0;
+                    int sx = Math.Max(1, cw / 36), sy = Math.Max(1, ch / 36);
+                    for (int y = 0; y < ch; y += sy)
+                        for (int x = 0; x < cw; x += sx)
+                        {
+                            var p = eyeImg[Math.Min(ox + x, eyeImg.Width - 1), Math.Min(oy + y, eyeImg.Height - 1)];
+                            if (p.A > 120 && (0.299f * p.R + 0.587f * p.G + 0.114f * p.B) < 65f) dark++;
+                        }
+                    return dark >= 4;
+                }
+
+                if (MeasureCellCoverage(eyeImg, eyeRows, eyeCols, defaultEyeCell, wBg, bBg) < 0.005f
+                    || (hasPupilColor && pupilImg is null && !CellHasDarkPupils(defaultEyeCell)))
+                {
+                    int totalCells = eyeRows * eyeCols;
+                    for (int ci = 0; ci < totalCells; ci++)
+                    {
+                        int probe = (ci + 4) % totalCells;
+                        if (MeasureCellCoverage(eyeImg, eyeRows, eyeCols, probe, wBg, bBg) >= 0.015f
+                            && (!hasPupilColor || CellHasDarkPupils(probe)))
+                        {
+                            defaultEyeCell = probe;
+                            break;
+                        }
+                    }
+                }
+
+                float rawOffX = GetS(isDotFlipbookEye ? "Flipbook.EyesUVOffsetX" : "FB_EyeUVOffsetX", 0f);
+                bool hasExplicitSingleEyeOffX = !isDotFlipbookEye && MathF.Abs(rawOffX) >= 0.05f;
+                bool isPaired = isDotFlipbookEye
+                    || !hasExplicitSingleEyeOffX
+                    || IsPairedEyeFlipbookCell(eyeImg, eyeRows, eyeCols, defaultEyeCell, wBg, bBg);
+
+                if (isPaired)
+                {
+                    float gScale = MathF.Abs(GetS(isDotFlipbookEye ? "Flipbook.EyesGlobalScale" : "FB_EyeUVScale",
+                        GetS("Flipbook scale", 1.0f)));
+                    if (gScale < 0.1f) gScale = 1.0f;
+                    float rawSX = GetS(isDotFlipbookEye ? "Flipbook.EyesUVScaleX" : "FB_EyeUVScaleX", 1.0f);
+                    float rawSY = GetS(isDotFlipbookEye ? "Flipbook.EyesUVScaleY" : "FB_EyeUVScaleY", 1.0f);
+                    bool flipEyeY = rawSY < 0f;
+                    float sx = MathF.Max(0.15f, MathF.Abs(rawSX));
+                    float sy = MathF.Max(0.15f, MathF.Abs(rawSY));
+                    float offX = GetS(isDotFlipbookEye ? "Flipbook.EyesUVOffsetX" : "FB_EyeUVOffsetX", GetS("Flipbook X", 0f));
+                    float offY = GetS(isDotFlipbookEye ? "Flipbook.EyesUVOffsetY" : "FB_EyeUVOffsetY", GetS("Flipbook Y", 0f));
+
+                    // Paired companion eye sheets map directly onto UV1 [0,1] via (uv - center) / scale
+                    float spanU = Math.Clamp(gScale * sx, 0.25f, 1.05f);
+                    float spanV = Math.Clamp(gScale * sy, 0.20f, 1.05f);
+                    // When scale > 1.05 (like FillBandit FB_EyeUVScale=1.49 or BloomScar 1.175), clamp smoothly inside [0,1]
+                    if (gScale * sx > 1.05f) spanU = Math.Clamp(1.0f / (gScale * sx * 0.85f), 0.35f, 0.96f);
+                    if (gScale * sy > 1.05f) spanV = Math.Clamp(1.0f / (gScale * sy * 0.85f), 0.30f, 0.96f);
+
+                    // Special case: RoboKitty (Flipbook=FaceShapes) uses Flipbook scale=0.58 on a 3x3 face card
+                    if (isRoboScreen)
+                    {
+                        spanU = 0.92f;
+                        spanV = 0.88f;
+                        offX = 0f;
+                        offY = 0f;
+                    }
+
+                    float uCenter = Math.Clamp(0.5f + offX, 0.15f, 0.85f);
+                    float vCenter = Math.Clamp(0.5f - offY, 0.14f, 0.86f);
+
+                    StampCellEx(
+                        faceUv1, eyeImg, eyeRows, eyeCols, defaultEyeCell,
+                        uCenter, vCenter, spanU, spanV,
+                        mirrorX: false, flipY: flipEyeY,
+                        treatWhiteAsBg: wBg, treatBlackAsBg: bBg,
+                        additiveTint: hasEmissiveFlipbook ? emissiveTintSrgb : null,
+                        chromaPupil: pupilImg);
+                }
+                else
+                {
+                    // Legacy single-eye sheet (Alastor / Hazbin Hotel style): stamp left + mirrored right
+                    float eyeOffX = MathF.Max(GetS("FB_EyeUVOffsetX", 0.17f), 0.185f);
+                    float eyeOffY = GetS("FB_EyeUVOffsetY", 0.03f);
+                    float eyeS = MathF.Max(0.25f, GetS("FB_EyeUVScale", 0.90f));
+                    float eyeSX = MathF.Max(0.25f, GetS("FB_EyeUVScaleX", 1.0f));
+                    float eyeSY = MathF.Max(0.25f, GetS("FB_EyeUVScaleY", 1.0f));
+                    float spanU = Math.Clamp(0.46f / (eyeS * eyeSX), 0.24f, 0.62f);
+                    float spanV = Math.Clamp(0.50f / (eyeS * eyeSY), 0.26f, 0.64f);
+                    StampCellEx(faceUv1, eyeImg, eyeRows, eyeCols, defaultEyeCell, 0.5f - eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: false, flipY: false, wBg, bBg, null, pupilImg);
+                    StampCellEx(faceUv1, eyeImg, eyeRows, eyeCols, defaultEyeCell, 0.5f + eyeOffX, 0.5f - eyeOffY, spanU, spanV, mirrorX: true, flipY: false, wBg, bBg, null, pupilImg);
+                }
+                hasFaceOverlay = true;
             }
 
             if (browImg is not null)
             {
-                int browN = DetectFlipbookGridSize(browImg, 3);
-                float browOffX = MathF.Max(GetS("FB_BrowUVOffsetX", 0.16f), 0.18f);
-                float browOffY = GetS("FB_BrowUVOffsetY", 0.03f);
-                float browS = MathF.Max(0.25f, GetS("FB_BrowUVScale", 0.90f));
-                float browSX = MathF.Max(0.25f, GetS("FB_BrowUVScaleX", 0.85f));
-                float browSY = MathF.Max(0.25f, GetS("FB_BrowUVScaleY", 0.85f));
-                float spanU = Math.Clamp(0.42f / (browS * browSX), 0.18f, 0.60f);
-                float spanV = Math.Clamp(0.36f / (browS * browSY), 0.16f, 0.55f);
-                StampCell(browImg, browN, 0.5f - browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: false);
-                StampCell(browImg, browN, 0.5f + browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: true);
+                ClassifySheetBackground(browImg, out bool wBg, out bool bBg);
+                var (detRows, detCols) = DetectFlipbookGridDimensions(browImg, 3, wBg, bBg);
+                int browRows = Math.Clamp((int)MathF.Round(GetS(isDotFlipbookBrow ? "Flipbook.BrowsRowCount" : "FB_BrowRowCount", detRows)), 1, 8);
+                int browCols = Math.Clamp((int)MathF.Round(GetS(isDotFlipbookBrow ? "Flipbook.BrowsColumnCount" : "FB_BrowColumnCount", detCols)), 1, 8);
+                int defaultBrowCell = 0;
+                if (vecParams.TryGetValue(isDotFlipbookBrow ? "Flipbook.BrowsRemap_0-3" : "FB_BrowRemap_0-3", out var browRemap))
+                    defaultBrowCell = Math.Clamp((int)MathF.Round(browRemap.R), 0, browRows * browCols - 1);
+
+                bool isPairedBrow = isDotFlipbookBrow || IsPairedEyeFlipbookCell(browImg, browRows, browCols, defaultBrowCell, wBg, bBg);
+                if (isPairedBrow)
+                {
+                    float gScale = MathF.Abs(GetS(isDotFlipbookBrow ? "Flipbook.BrowsGlobalScale" : "FB_BrowUVScale", 1.0f));
+                    if (gScale < 0.1f) gScale = 1.0f;
+                    float rawSX = GetS(isDotFlipbookBrow ? "Flipbook.BrowsUVScaleX" : "FB_BrowUVScaleX", 1.0f);
+                    float rawSY = GetS(isDotFlipbookBrow ? "Flipbook.BrowsUVScaleY" : "FB_BrowUVScaleY", 1.0f);
+                    bool flipBrowY = rawSY < 0f;
+                    float offX = GetS(isDotFlipbookBrow ? "Flipbook.BrowsUVOffsetX" : "FB_BrowUVOffsetX", 0f);
+                    float offY = GetS(isDotFlipbookBrow ? "Flipbook.BrowsUVOffsetY" : "FB_BrowUVOffsetY", 0.20f);
+                    float spanU = Math.Clamp(gScale * MathF.Abs(rawSX), 0.25f, 0.95f);
+                    float spanV = Math.Clamp(gScale * MathF.Abs(rawSY), 0.18f, 0.85f);
+                    StampCellEx(faceUv1, browImg, browRows, browCols, defaultBrowCell,
+                        Math.Clamp(0.5f + offX, 0.15f, 0.85f),
+                        Math.Clamp(0.5f - offY, 0.10f, 0.85f),
+                        spanU, spanV, mirrorX: false, flipY: flipBrowY, wBg, bBg);
+                }
+                else
+                {
+                    float browOffX = MathF.Max(GetS("FB_BrowUVOffsetX", 0.16f), 0.18f);
+                    float browOffY = GetS("FB_BrowUVOffsetY", 0.03f);
+                    float browS = MathF.Max(0.25f, GetS("FB_BrowUVScale", 0.90f));
+                    float browSX = MathF.Max(0.25f, GetS("FB_BrowUVScaleX", 0.85f));
+                    float browSY = MathF.Max(0.25f, GetS("FB_BrowUVScaleY", 0.85f));
+                    float spanU = Math.Clamp(0.42f / (browS * browSX), 0.18f, 0.60f);
+                    float spanV = Math.Clamp(0.36f / (browS * browSY), 0.16f, 0.55f);
+                    StampCellEx(faceUv1, browImg, browRows, browCols, defaultBrowCell, 0.5f - browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: false, flipY: false, wBg, bBg);
+                    StampCellEx(faceUv1, browImg, browRows, browCols, defaultBrowCell, 0.5f + browOffX, 0.5f - browOffY - 0.075f, spanU, spanV, mirrorX: true, flipY: false, wBg, bBg);
+                }
+                hasFaceOverlay = true;
             }
 
             // Determine if this material uses UDIM-shifted mouth UV1 (e.g. Charlie: head UV1.X in [-1,0] with FB_MouthUVOffsetX=1.0)
-            float mouthRawOffX = GetS("FB_MouthUVOffsetX", 0.0f);
-            float mouthUdimShift = MathF.Abs(mouthRawOffX) >= 0.75f ? MathF.Round(mouthRawOffX) : 0f;
+            float mouthRawOffX = GetS(isDotFlipbookMouth ? "Flipbook.MouthUVOffsetX" : "FB_MouthUVOffsetX", 0.0f);
+            float mouthUdimShift = (!isDotFlipbookMouth && MathF.Abs(mouthRawOffX) >= 0.75f) ? MathF.Round(mouthRawOffX) : 0f;
             float mouthLocalOffX = mouthRawOffX - mouthUdimShift;
 
             if (mouthImg is not null)
             {
-                int mouthN = DetectFlipbookGridSize(mouthImg, 4);
-                float mouthOffY = GetS("FB_MouthUVOffsetY", eyeImg is not null ? -0.28f : 0.08f);
-                float mouthS = MathF.Max(0.25f, GetS("FB_MouthUVScale", eyeImg is not null ? 0.72f : 0.80f));
-                float mouthSX = MathF.Max(0.25f, GetS("FB_MouthUVScaleX", eyeImg is not null ? 0.77f : 1.0f));
-                float mouthSY = MathF.Max(0.25f, GetS("FB_MouthUVScaleY", eyeImg is not null ? 0.62f : 1.0f));
-                float spanU = Math.Clamp((eyeImg is not null ? 0.36f : 0.60f) / (mouthS * mouthSX), 0.28f, 0.82f);
-                float spanV = Math.Clamp((eyeImg is not null ? 0.20f : 0.52f) / (mouthS * mouthSY), 0.16f, 0.72f);
-                // For ToonFE skins without FB_EyeFlipbookTexture (Charlie/Vaggie), UV1 on the head maps directly to the lower face/mouth
-                float vCenter = eyeImg is not null ? (0.5f - mouthOffY) : (0.58f + mouthOffY);
-                StampCell(mouthImg, mouthN, 0.5f + mouthLocalOffX, Math.Clamp(vCenter, 0.15f, 0.85f), spanU, spanV, mirrorX: false);
+                ClassifySheetBackground(mouthImg, out bool wBg, out bool bBg);
+                var (detRows, detCols) = DetectFlipbookGridDimensions(mouthImg, 4, wBg, bBg);
+                int mouthRows = Math.Clamp((int)MathF.Round(GetS(isDotFlipbookMouth ? "Flipbook.MouthRowCount" : "FB_MouthRowCount", detRows)), 1, 8);
+                int mouthCols = Math.Clamp((int)MathF.Round(GetS(isDotFlipbookMouth ? "Flipbook.MouthColumnCount" : "FB_MouthColumnCount", detCols)), 1, 8);
+                int defaultMouthCell = 0;
+                if (vecParams.TryGetValue(isDotFlipbookMouth ? "Flipbook.MouthRemap_0-3" : "FB_MouthRemap_0-3", out var mouthRemap))
+                    defaultMouthCell = Math.Clamp((int)MathF.Round(mouthRemap.R), 0, mouthRows * mouthCols - 1);
+
+                if (mouthTile2Uv1 is not null)
+                {
+                    // Mouth lives on dedicated UV1 tile u2_v0 (e.g. Tails Companion_SizeTribe)!
+                    float rawOffX2 = GetS("Flipbook.MouthUVOffsetX", 0f);
+                    float rawOffY2 = GetS("Flipbook.MouthUVOffsetY", 0f);
+                    float gScale2 = MathF.Abs(GetS("Flipbook.MouthGlobalScale", 0.25f));
+                    float spanU2 = Math.Clamp(gScale2 * 2.6f, 0.16f, 0.55f);
+                    float spanV2 = Math.Clamp(gScale2 * 2.0f, 0.14f, 0.45f);
+                    float uC2 = Math.Clamp(0.5f + rawOffX2, 0.12f, 0.88f);
+                    float vC2 = Math.Clamp(0.5f - rawOffY2, 0.12f, 0.88f);
+                    StampCellEx(mouthTile2Uv1, mouthImg, mouthRows, mouthCols, defaultMouthCell, uC2, vC2, spanU2, spanV2, mirrorX: false, flipY: false, wBg, bBg);
+                }
+                else if (isDotFlipbookMouth && !bakeTwoTilePupils)
+                {
+                    // Companion dot-notation Flipbook.MouthTexture on UV1 tile u0_v0 (BloomScar, ListDizzy, AvenuePole, TapiTime, ComicTabby)
+                    float gScale = MathF.Abs(GetS("Flipbook.MouthGlobalScale", 1.0f));
+                    if (gScale < 0.05f) gScale = 1.0f;
+                    float rawSX = GetS("Flipbook.MouthUVScaleX", 1.0f);
+                    float rawSY = GetS("Flipbook.MouthUVScaleY", 1.0f);
+                    bool flipMouthY = rawSY < 0f;
+                    float offY = GetS("Flipbook.MouthUVOffsetY", -0.18f);
+                    float spanU = Math.Clamp(gScale * MathF.Abs(rawSX) * 0.65f, 0.22f, 0.86f);
+                    float spanV = Math.Clamp(gScale * MathF.Abs(rawSY) * 0.65f, 0.18f, 0.82f);
+                    float uC = Math.Clamp(0.5f + mouthLocalOffX, 0.15f, 0.85f);
+                    float vC = eyeImg is not null
+                        ? Math.Clamp(0.5f - offY, 0.20f, 0.86f)
+                        : Math.Clamp(0.5f + (MathF.Abs(offY) < 0.30f ? offY : 0f), 0.22f, 0.78f);
+                    StampCellEx(faceUv1, mouthImg, mouthRows, mouthCols, defaultMouthCell, uC, vC, spanU, spanV, mirrorX: false, flipY: flipMouthY, wBg, bBg);
+                    hasFaceOverlay = true;
+                }
+                else if (!bakeTwoTilePupils)
+                {
+                    float mouthOffY = GetS("FB_MouthUVOffsetY", eyeImg is not null ? -0.28f : 0.08f);
+                    float mouthS = MathF.Max(0.25f, GetS("FB_MouthUVScale", eyeImg is not null ? 0.72f : 0.80f));
+                    float mouthSX = MathF.Max(0.25f, GetS("FB_MouthUVScaleX", eyeImg is not null ? 0.77f : 1.0f));
+                    float mouthSY = MathF.Max(0.25f, GetS("FB_MouthUVScaleY", eyeImg is not null ? 0.62f : 1.0f));
+                    float spanU = Math.Clamp((eyeImg is not null ? 0.36f : 0.60f) / (mouthS * mouthSX), 0.22f, 0.82f);
+                    float spanV = Math.Clamp((eyeImg is not null ? 0.20f : 0.52f) / (mouthS * mouthSY), 0.16f, 0.72f);
+                    float vCenter = eyeImg is not null ? (0.5f - mouthOffY) : (0.58f + mouthOffY);
+                    StampCellEx(faceUv1, mouthImg, mouthRows, mouthCols, defaultMouthCell, 0.5f + mouthLocalOffX, Math.Clamp(vCenter, 0.15f, 0.85f), spanU, spanV, mirrorX: false, flipY: false, wBg, bBg);
+                    hasFaceOverlay = true;
+                }
             }
 
             // Prepare 3D vertex-color eyeball & pupil baking parameters (for M_SmoothGriffin_Parent skins: Charlie, Vaggie, etc.)
@@ -6618,16 +7653,135 @@ public static class Program
                 : new Rgba32(220, 35, 45, 255);
             vecParams.TryGetValue("PupilOffset_L", out var pupilOffL);
             vecParams.TryGetValue("PupilOffset_R", out var pupilOffR);
-            float pupilScale = Math.Clamp(GetS("PupilMap_Scale", 1.5f), 0.5f, 5.0f);
+            if (vecParams.TryGetValue("EyeAnimation.PupilOffset_L", out var eaOffL)) pupilOffL = eaOffL;
+            if (vecParams.TryGetValue("EyeAnimation.PupilOffset_R", out var eaOffR)) pupilOffR = eaOffR;
+            float pupilScale = Math.Clamp(GetS("EyeAnimation.PupilMap_Scale", GetS("PupilMap_Scale", 1.5f)), 0.3f, 5.0f);
+            float pupilUvRatio = Math.Clamp(GetS("EyeAnimation.PupilMap_UV_Ratio", GetS("PupilMap_UV_Ratio", 1.0f)), 0.6f, 2.2f);
             bool pupilIs2x1 = pupilImg is not null && pupilImg.Width >= pupilImg.Height * 1.75;
 
             var hiddenBuckets = BuildHiddenToonBuckets(scalarParams, vecParams, out var hideMask);
             FColor[]? colors = lod.VertexColors is { Length: > 0 } ? lod.VertexColors[0].Colors : null;
 
-            // 2. Rasterize UV1 face overlay + 3D vertex-color eyes directly onto UV0 baseImg across every visible head triangle!
-            var extraUv1 = lod.ExtraUvs[0];
             int bw = baseImg.Width;
             int bh = baseImg.Height;
+
+            // Helper to sample localized EyeMask / FX2 channel at UV0 pixel (px, py)
+            Vector4 eyeMaskCh = new(1f, 0f, 0f, 0f);
+            if (vecParams.TryGetValue("EyeAnimation.EyeMaskChannel", out var emc))
+                eyeMaskCh = new Vector4(emc.R, emc.G, emc.B, emc.A);
+            float SampleEyeMaskAt(int px, int py)
+            {
+                if (eyeMaskImg is null) return 1f;
+                int mx = Math.Clamp((int)((long)px * eyeMaskImg.Width / bw), 0, eyeMaskImg.Width - 1);
+                int my = Math.Clamp((int)((long)py * eyeMaskImg.Height / bh), 0, eyeMaskImg.Height - 1);
+                var mp = eyeMaskImg[mx, my];
+                float v = (mp.R / 255f) * eyeMaskCh.X + (mp.G / 255f) * eyeMaskCh.Y + (mp.B / 255f) * eyeMaskCh.Z;
+                return Math.Clamp(v, 0f, 1f);
+            }
+
+            // Pre-scan 2-eye UV1 tiles (u0_v0 & u1_v0) to:
+            // (a) verify whether baseImg already has dark pupils baked in (e.g. EdibleCable, TrotUdon, CacaoLynx, QuiltLaze)
+            // (b) compute exact eye UV1 bounding box per tile when FX2 / EyeMask isolates eyeballs inside a wider face tile (e.g. PrankCarbon!)
+            bool shouldBakeTwoTilePupils = false;
+            float[] tileMinU = [1f, 1f], tileMaxU = [0f, 0f], tileMinV = [1f, 1f], tileMaxV = [0f, 0f];
+            bool pupilImgHasAlpha = false;
+            Rgba32 pupilBgColor = new(255, 255, 255, 255);
+            if (bakeTwoTilePupils)
+            {
+                if (pupilImg is not null)
+                {
+                    pupilBgColor = pupilImg[0, 0];
+                    int minA = 255;
+                    int sx = Math.Max(1, pupilImg.Width / 24);
+                    int sy = Math.Max(1, pupilImg.Height / 24);
+                    for (int y = 0; y < pupilImg.Height; y += sy)
+                        for (int x = 0; x < pupilImg.Width; x += sx)
+                            if (pupilImg[x, y].A < minA) minA = pupilImg[x, y].A;
+                    pupilImgHasAlpha = minA < 235;
+                }
+
+                int eyeSampled = 0, eyeDark = 0;
+                for (int f = 0; f < section.NumFaces; f++)
+                {
+                    int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                    int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                    int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+                    var u1a = (Vector2)extraUv1[i0];
+                    var u1b = (Vector2)extraUv1[i1];
+                    var u1c = (Vector2)extraUv1[i2];
+                    float avgU = (u1a.X + u1b.X + u1c.X) / 3f;
+                    float avgV = (u1a.Y + u1b.Y + u1c.Y) / 3f;
+                    if (avgV < 0.002f || avgV >= 1.0f || avgU < 0.002f || avgU >= 2.0f) continue;
+                    int tileIdx = avgU >= 1.0f ? 1 : 0;
+
+                    var u0a = (Vector2)lod.Vertices[i0].Uv;
+                    var u0b = (Vector2)lod.Vertices[i1].Uv;
+                    var u0c = (Vector2)lod.Vertices[i2].Uv;
+                    float cu0 = (u0a.X + u0b.X + u0c.X) / 3f;
+                    float cv0 = (u0a.Y + u0b.Y + u0c.Y) / 3f;
+                    int cpx = Math.Clamp((int)(cu0 * (bw - 1)), 0, bw - 1);
+                    int cpy = Math.Clamp((int)(cv0 * (bh - 1)), 0, bh - 1);
+                    if (eyeMaskImg is not null && SampleEyeMaskAt(cpx, cpy) < 0.35f) continue;
+
+                    float lu = avgU - tileIdx;
+                    float lv = avgV;
+                    if (lu < tileMinU[tileIdx]) tileMinU[tileIdx] = lu;
+                    if (lu > tileMaxU[tileIdx]) tileMaxU[tileIdx] = lu;
+                    if (lv < tileMinV[tileIdx]) tileMinV[tileIdx] = lv;
+                    if (lv > tileMaxV[tileIdx]) tileMaxV[tileIdx] = lv;
+
+                    var bp = baseImg[cpx, cpy];
+                    float lum = (0.299f * bp.R + 0.587f * bp.G + 0.114f * bp.B) / 255f;
+                    eyeSampled++;
+                    if (lum < 0.25f) eyeDark++;
+                }
+
+                // Only bake pupils if the eye region on baseImg is blank/light sclera (< 3.5% dark pixels)!
+                // Wait: PromDutch has a thick black ring around a giant empty white eye (only 1px center dot),
+                // so also check the inner center 40% of each eye tile when eyeMaskImg is absent!
+                float darkRatio = eyeSampled > 0 ? eyeDark / (float)eyeSampled : 0f;
+                if (eyeSampled >= 8 && darkRatio < 0.035f)
+                {
+                    shouldBakeTwoTilePupils = true;
+                }
+                else if (eyeSampled >= 20 && eyeMaskImg is null && pupilTex is null)
+                {
+                    // Check specifically the inner center of the eye UV1 tile ([0.35..0.65]) for hollow white eyes like PromDutch!
+                    int centerTotal = 0, centerDark = 0;
+                    for (int f = 0; f < section.NumFaces; f++)
+                    {
+                        int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                        int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                        int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+                        var u1a = (Vector2)extraUv1[i0];
+                        var u1b = (Vector2)extraUv1[i1];
+                        var u1c = (Vector2)extraUv1[i2];
+                        float avgU = (u1a.X + u1b.X + u1c.X) / 3f;
+                        float avgV = (u1a.Y + u1b.Y + u1c.Y) / 3f;
+                        if (avgV < 0.35f || avgV > 0.65f || avgU < 0.002f || avgU >= 2.0f) continue;
+                        float lu = avgU - MathF.Floor(avgU);
+                        if (lu < 0.35f || lu > 0.65f) continue;
+                        var u0a = (Vector2)lod.Vertices[i0].Uv;
+                        var u0b = (Vector2)lod.Vertices[i1].Uv;
+                        var u0c = (Vector2)lod.Vertices[i2].Uv;
+                        int cpx = Math.Clamp((int)((u0a.X + u0b.X + u0c.X) / 3f * (bw - 1)), 0, bw - 1);
+                        int cpy = Math.Clamp((int)((u0a.Y + u0b.Y + u0c.Y) / 3f * (bh - 1)), 0, bh - 1);
+                        var bp = baseImg[cpx, cpy];
+                        float lum = (0.299f * bp.R + 0.587f * bp.G + 0.114f * bp.B) / 255f;
+                        centerTotal++;
+                        if (lum < 0.25f) centerDark++;
+                    }
+                    if (centerTotal >= 6 && centerDark / (float)centerTotal < 0.04f)
+                        shouldBakeTwoTilePupils = true;
+                }
+            }
+
+            if (!hasFaceOverlay && !bake3dEyes && !shouldBakeTwoTilePupils && mouthTile2Uv1 is null)
+                return;
+
+            using var emissiveOutImg = hasEmissiveFlipbook ? new Image<Rgba32>(bw, bh, new Rgba32(0, 0, 0, 255)) : null;
+
+            // 2. Rasterize UV1 face overlay + 2-eye UV1 PupilMap + u2_v0 Mouth + 3D vertex-color eyes onto UV0 baseImg!
             for (int f = 0; f < section.NumFaces; f++)
             {
                 int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
@@ -6659,11 +7813,22 @@ public static class Program
                 var u1b = (Vector2)extraUv1[i1];
                 var u1c = (Vector2)extraUv1[i2];
 
-                // Skip triangles outside the face UV1 region
+                // Skip triangles outside the face UV1 region (including body tile u0_v1 where V >= 0.992 or collapsed at V=1.0!)
                 if (MathF.Abs(u1a.X) <= 0.001f && MathF.Abs(u1a.Y) <= 0.001f
                     && MathF.Abs(u1b.X) <= 0.001f && MathF.Abs(u1b.Y) <= 0.001f
                     && MathF.Abs(u1c.X) <= 0.001f && MathF.Abs(u1c.Y) <= 0.001f)
                     continue;
+                float avgTriV = (u1a.Y + u1b.Y + u1c.Y) / 3f;
+                float triVSpan = MathF.Max(u1a.Y, MathF.Max(u1b.Y, u1c.Y)) - MathF.Min(u1a.Y, MathF.Min(u1b.Y, u1c.Y));
+                float triUSpan = MathF.Max(u1a.X, MathF.Max(u1b.X, u1c.X)) - MathF.Min(u1a.X, MathF.Min(u1b.X, u1c.X));
+                // Body triangles parked at UV1=(0,1) or UV1=(u,1.0) have avgTriV >= 0.992 and tiny UV1 span — NEVER overwrite them!
+                if (avgTriV < -0.02f || avgTriV > 1.02f) continue;
+                if (avgTriV >= 0.985f && triVSpan < 0.015f) continue;
+                if (triUSpan < 0.0005f && triVSpan < 0.0005f) continue;
+
+                float avgTriU = (u1a.X + u1b.X + u1c.X) / 3f;
+                bool isTile2MouthTri = mouthTile2Uv1 is not null && avgTriU >= 1.98f && avgTriU <= 3.02f;
+                bool isTwoTileEyeTri = shouldBakeTwoTilePupils && avgTriU >= -0.02f && avgTriU < 2.0f;
 
                 float ax = u0a.X * (bw - 1), ay = u0a.Y * (bh - 1);
                 float bx = u0b.X * (bw - 1), by = u0b.Y * (bh - 1);
@@ -6689,6 +7854,7 @@ public static class Program
 
                         float rawU = w0 * u1a.X + w1 * u1b.X + w2 * u1c.X;
                         float rawV = w0 * u1a.Y + w1 * u1b.Y + w2 * u1c.Y;
+                        if (rawV < -0.02f || rawV > 1.02f) continue;
 
                         if (is3dEyeTri)
                         {
@@ -6705,7 +7871,6 @@ public static class Program
                             Rgba32 eyeOut = eyeballRgba;
                             if (pupilImg is not null)
                             {
-                                // Keep PupilMap centered inside the visible eyeball UV1 tile (clamping extreme UE shader scales like 3.0)
                                 float effScale = Math.Clamp(pupilScale, 0.85f, 1.45f);
                                 float su = (eu - 0.5f) * effScale + 0.5f - pOff.R * 0.08f;
                                 float sv = (ev - 0.5f) * effScale + 0.5f + pOff.G * 0.08f;
@@ -6718,9 +7883,9 @@ public static class Program
                                     if (!isPinkScleraKey)
                                     {
                                         if (pLum < 0.28f)
-                                            eyeOut = new Rgba32(18, 10, 14, 255); // crisp dark pupil center
+                                            eyeOut = new Rgba32(18, 10, 14, 255);
                                         else if (pLum > 0.78f)
-                                            eyeOut = pSample; // bright cream/white iris ring
+                                            eyeOut = pSample;
                                         else
                                             eyeOut = pupilRgba;
                                     }
@@ -6728,7 +7893,6 @@ public static class Program
                             }
                             else
                             {
-                                // Crisp vertical-oval cartoon iris & pupil (Charlie Morningstar style)
                                 float cxEye = 0.5f + pOff.R * 0.25f;
                                 float cyEye = 0.5f - pOff.G * 0.25f;
                                 float rx = 0.17f / MathF.Sqrt(pupilScale);
@@ -6737,13 +7901,101 @@ public static class Program
                                 float dy = (ev - cyEye) / ry;
                                 float d2 = dx * dx + dy * dy;
                                 if (d2 <= 0.38f)
-                                    eyeOut = new Rgba32(18, 8, 12, 255); // sleek black pupil center
+                                    eyeOut = new Rgba32(18, 8, 12, 255);
                                 else if (d2 <= 1.0f)
-                                    eyeOut = pupilRgba; // vivid iris (e.g. Charlie's crimson red)
+                                    eyeOut = pupilRgba;
                             }
                             baseImg[px, py] = eyeOut;
                             continue;
                         }
+
+                        if (isTile2MouthTri && mouthTile2Uv1 is not null)
+                        {
+                            float mu = Math.Clamp(rawU - 2.0f, 0f, 1f);
+                            float mv = Math.Clamp(rawV, 0f, 1f);
+                            var mOv = SampleBilinear(mouthTile2Uv1, mu, mv);
+                            if (mOv.A > 4)
+                                baseImg[px, py] = AlphaBlend(baseImg[px, py], mOv);
+                            continue;
+                        }
+
+                        if (isTwoTileEyeTri)
+                        {
+                            float eyeMaskW = SampleEyeMaskAt(px, py);
+                            if (eyeMaskW < 0.25f) continue;
+
+                            int tileIdx = rawU >= 1.0f ? 1 : 0;
+                            float eu = Math.Clamp(rawU - tileIdx, 0f, 1f);
+                            float ev = Math.Clamp(rawV, 0f, 1f);
+
+                            // When a localized FX2/EyeMask isolates eyeballs inside a wider face UV1 tile (e.g. Elf on the Shelf!),
+                            // normalize (eu, ev) to the exact eyeball UV1 bounding box so PupilMap lands dead-center on each eyeball!
+                            float spanU = tileMaxU[tileIdx] - tileMinU[tileIdx];
+                            float spanV = tileMaxV[tileIdx] - tileMinV[tileIdx];
+                            bool isSubRegionMask = eyeMaskImg is not null && spanU > 0.04f && spanV > 0.04f
+                                && (spanU < 0.85f || spanV < 0.85f);
+                            if (isSubRegionMask)
+                            {
+                                eu = (eu - tileMinU[tileIdx]) / spanU;
+                                ev = (ev - tileMinV[tileIdx]) / spanV;
+                            }
+
+                            var pOff = tileIdx == 1 ? pupilOffR : pupilOffL;
+                            float effScale = isSubRegionMask ? Math.Clamp(pupilScale * 0.78f, 0.70f, 1.05f) : Math.Clamp(pupilScale, 0.70f, 2.0f);
+                            float offX = isSubRegionMask ? 0f : Math.Clamp(pOff.R, -0.15f, 0.15f);
+                            float offY = isSubRegionMask ? 0f : Math.Clamp(pOff.G, -0.15f, 0.15f);
+
+                            if (pupilImg is not null)
+                            {
+                                float su = (eu - 0.5f) * effScale + 0.5f + offX;
+                                float sv = (ev - 0.5f) * effScale + 0.5f + offY;
+                                if (su >= 0f && su <= 1f && sv >= 0f && sv <= 1f)
+                                {
+                                    float texU = pupilIs2x1 ? su * 0.5f : su;
+                                    var pSample = SampleBilinear(pupilImg, texU, sv);
+                                    if (pupilImgHasAlpha)
+                                    {
+                                        byte effA = (byte)Math.Clamp(pSample.A * eyeMaskW, 0f, 255f);
+                                        if (effA > 4)
+                                            baseImg[px, py] = AlphaBlend(baseImg[px, py], new Rgba32(pSample.R, pSample.G, pSample.B, effA));
+                                    }
+                                    else
+                                    {
+                                        // Opaque pupil sheet (e.g. Squanchy T_AboutJury_Pupil_D)
+                                        byte effA = (byte)Math.Clamp(eyeMaskW * 255f, 0f, 255f);
+                                        baseImg[px, py] = AlphaBlend(baseImg[px, py], new Rgba32(pSample.R, pSample.G, pSample.B, effA));
+                                    }
+                                }
+                                else if (!pupilImgHasAlpha)
+                                {
+                                    byte effA = (byte)Math.Clamp(eyeMaskW * 255f, 0f, 255f);
+                                    baseImg[px, py] = AlphaBlend(baseImg[px, py], new Rgba32(pupilBgColor.R, pupilBgColor.G, pupilBgColor.B, effA));
+                                }
+                            }
+                            else
+                            {
+                                // Procedural cartoon black SDF dot pupil (ElixirFret, ZestySilo, PromDutch)
+                                var curPx = baseImg[px, py];
+                                float curLum = (curPx.R * 0.299f + curPx.G * 0.587f + curPx.B * 0.114f) / 255f;
+                                if (curLum < 0.12f) continue; // Keep existing thick black cartoon eye outlines!
+                                float baseRad = pupilScale < 0.45f
+                                    ? 0.14f // Small crisp dot pupil (e.g. Rigby PromDutch PupilMap_Scale=0.30)
+                                    : Math.Clamp(0.22f / MathF.Sqrt(Math.Clamp(pupilScale, 0.5f, 2.2f)), 0.13f, 0.28f);
+                                float rx = baseRad;
+                                float ry = Math.Clamp(baseRad * pupilUvRatio, 0.13f, 0.36f);
+                                float dx = (eu - 0.5f) / rx;
+                                float dy = (ev - 0.5f) / ry;
+                                float dist = MathF.Sqrt(dx * dx + dy * dy);
+                                if (dist < 1.08f)
+                                {
+                                    float alpha = Math.Clamp((1.08f - dist) / 0.14f, 0f, 1f) * eyeMaskW;
+                                    baseImg[px, py] = AlphaBlend(baseImg[px, py], new Rgba32(14, 14, 18, (byte)(alpha * 255f)));
+                                }
+                            }
+                            continue;
+                        }
+
+                        if (!hasFaceOverlay) continue;
 
                         // Main head / face UV1 projection (apply UDIM shift when FB_MouthUVOffsetX shifts [-1,0] -> [0,1])
                         float shiftedU = rawU + mouthUdimShift;
@@ -6754,6 +8006,8 @@ public static class Program
                         if (overlay.A > 4)
                         {
                             baseImg[px, py] = AlphaBlend(baseImg[px, py], overlay);
+                            if (emissiveOutImg is not null)
+                                emissiveOutImg[px, py] = AlphaBlend(emissiveOutImg[px, py], overlay);
                         }
                     }
                 }
@@ -6763,7 +8017,18 @@ public static class Program
             baseImg.SaveAsPng(ms);
             ImageBuilder bakedImg = ms.ToArray();
             bakedImg.Name = $"{rawMat.Name}_BakedFace";
+            matBuilder.WithBaseColor(Vector4.One);
             matBuilder.WithChannelImage(KnownChannel.BaseColor, bakedImg);
+
+            if (emissiveOutImg is not null)
+            {
+                using var ems = new MemoryStream();
+                emissiveOutImg.SaveAsPng(ems);
+                ImageBuilder emImg = ems.ToArray();
+                emImg.Name = $"{rawMat.Name}_BakedFaceEmissive";
+                matBuilder.WithChannelImage(KnownChannel.Emissive, emImg);
+                matBuilder.WithEmissive(Vector3.One, 1.35f);
+            }
         }
         catch { }
     }
@@ -7014,9 +8279,9 @@ public static class Program
     }
 
     /// <summary>
-    /// Reads UE5 ToonFE "Hide Element 01..06" scalar parameters + "Hide Vertex Channel" vector mask
-    /// used by Fortnite cartoon/anime skins (e.g. Charlie Morningstar, Vaggie) to hide alternate
-    /// stacked 3D eye/eyebrow expression meshes via vertex color buckets (0.10, 0.15, ..., 0.60).
+    /// Reads UE5 ToonFE "Hide Element 01..10" scalar parameters + "Hide Vertex Channel" vector mask,
+    /// plus UE5 Companion stacked vertex-color eye expression shaders (ShadowLap, WartyBark, OraclePlane)
+    /// where VertColor_DefaultPose (0.10) is shown while alternate Blink/Squint/BrowDown/Wide buckets are hidden.
     /// </summary>
     private static List<float> BuildHiddenToonBuckets(
         Dictionary<string, float> scalarParams,
@@ -7043,6 +8308,14 @@ public static class Program
             ("Hide Element 05", 0.50f),
             ("Hide Element 4_5", 0.55f),
             ("Hide Element 06", 0.60f),
+            ("Hide Element 5_5", 0.65f),
+            ("Hide Element 07", 0.70f),
+            ("Hide Element 6_5", 0.75f),
+            ("Hide Element 08", 0.80f),
+            ("Hide Element 7_5", 0.85f),
+            ("Hide Element 09", 0.90f),
+            ("Hide Element 8_5", 0.95f),
+            ("Hide Element 10", 1.00f),
         ];
 
         foreach (var (pName, bucketVal) in defs)
@@ -7052,6 +8325,38 @@ public static class Program
                 buckets.Add(bucketVal);
             }
         }
+
+        // Stacked 3D vertex-color expression poses (e.g. Companion_ShadowLap, Companion_OraclePlane):
+        // when no explicit Hide Element scalars hide alternate poses, hide non-default VertColor_* pose buckets
+        // so Blink / Squint / BrowDown / EyeWide geometry doesn't stack on top of DefaultPose!
+        if (buckets.Count == 0 && scalarParams.TryGetValue("VertColor_DefaultPose", out var defaultPoseVal))
+        {
+            if (vecParams.TryGetValue("EyeVertexColorChannel", out var evc))
+                channelMask = new Vector3(evc.R, evc.G, evc.B);
+            else if (vecParams.TryGetValue("BrowVertexColorChannel", out var bvc))
+                channelMask = new Vector3(bvc.R, bvc.G, bvc.B);
+
+            foreach (var kv in scalarParams)
+            {
+                if (!kv.Key.StartsWith("VertColor_", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Key.Equals("VertColor_DefaultPose", StringComparison.OrdinalIgnoreCase)) continue;
+                if (kv.Value >= 0.05f && kv.Value <= 0.85f && MathF.Abs(kv.Value - defaultPoseVal) > 0.025f)
+                {
+                    if (!buckets.Any(b => MathF.Abs(b - kv.Value) < 0.01f))
+                        buckets.Add(kv.Value);
+                }
+            }
+        }
+        else if (buckets.Count == 0
+            && vecParams.ContainsKey("FB_EyeRemap_0-3")
+            && vecParams.TryGetValue("DebugVertColorChannel", out var dvc)
+            && !scalarParams.ContainsKey("FB_EyeUVScale"))
+        {
+            // Companion_OraclePlane: 5 stacked 3D eye expressions on Green vertex color (0.10 = default open eyes)
+            channelMask = new Vector3(dvc.R, dvc.G, dvc.B);
+            buckets.AddRange([0.15f, 0.20f, 0.25f, 0.30f, 0.35f, 0.40f, 0.45f, 0.50f]);
+        }
+
         return buckets;
     }
 
@@ -7073,7 +8378,7 @@ public static class Program
 
         bool MatchesBucket(float v)
         {
-            if (v < 0.05f || v > 0.70f) return false;
+            if (v < 0.05f || v > 0.96f) return false;
             for (int i = 0; i < hiddenBuckets.Count; i++)
             {
                 if (MathF.Abs(v - hiddenBuckets[i]) <= 0.024f) return true;
@@ -7088,12 +8393,15 @@ public static class Program
     }
 
     /// <summary>
-    /// Bakes UE5 Companion procedural eye shaders onto BaseColor (UV0) for all 92 Sidekicks:
+    /// Bakes UE5 Companion procedural eye & special head/face shaders onto BaseColor (UV0) for all 109 pets:
+    /// - M_AutoMeow_Eyes (Kyo): bakes glowing cyan default expression from Flipbook.EyesTexture onto visor UV0 box.
     /// - MI_AnimalEyes_Parent_Global (Puss in Boots, Empress, etc.): composites T_Eye_Iris + Sclera/Iris/Pupil colors
     ///   + pupil_shape/pupil_size + glossy highlight onto each eye's exact UV0 island.
     /// - MI_Companion_Eyes_Parent / MI_SK_Eyes_Base_V1 / MI_PolarBlind_Eyes (31+ Sidekicks): tints grayscale iris
     ///   regions inside each eye's UV circle with EyeTintColor/EyeTintColor2 while preserving black pupils.
-    /// - M_AutoMeow_Eyes (Kyo): bakes default expression from Flipbook.EyesTexture.
+    /// - Emissive-driven eyes (LavaRex, DustyWing, RareKrow): bakes glowing Emissive mask * tint onto BaseColor + Emissive.
+    /// - Procedural Slurp head (BandSoda): bakes glowing cyan Slurp dome + dark glossy eyes + mouth from UV1 tiles.
+    /// - Eye-line overlay cards (ShadowLap) & untextured procedural graffiti sprite cards (NibbleMoss).
     /// </summary>
     private static void TryBakeCompanionEyeMaterial<TVertex>(
         UMaterialInterface sectionRawMat,
@@ -7105,12 +8413,19 @@ public static class Program
     {
         if (sectionRawMat is not UMaterialInstanceConstant) return;
         var matNameLower = sectionRawMat.Name.ToLowerInvariant();
-        if (!matNameLower.Contains("eye") && !matNameLower.Contains("iris"))
+        bool isNamedEye = matNameLower.Contains("eye") || matNameLower.Contains("iris");
+        bool isSpecialNonEye = matNameLower.Contains("slurp")
+            || matNameLower.Contains("bandsoda_head")
+            || matNameLower.Contains("bodyaccextra")
+            || matNameLower.Contains("graffitioutline")
+            || matNameLower.Contains("graffitisprites");
+        if (!isNamedEye && !isSpecialNonEye)
             return;
 
         // Avoid re-baking the same cached MaterialBuilder twice
         var existingImg = matBuilder.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage;
-        if (existingImg is not null && existingImg.Name is { } en && en.EndsWith("_BakedEye", StringComparison.Ordinal))
+        if (existingImg is not null && existingImg.Name is { } en
+            && (en.EndsWith("_BakedEye", StringComparison.Ordinal) || en.EndsWith("_BakedSlurp", StringComparison.Ordinal)))
             return;
 
         var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
@@ -7123,6 +8438,137 @@ public static class Program
             MathF.Pow(Math.Clamp(c.G, 0f, 1f), 1f / 2.2f),
             MathF.Pow(Math.Clamp(c.B, 0f, 1f), 1f / 2.2f)
         );
+
+        // Special Case A: Untextured procedural graffiti sprite/outline cards (Companion_NibbleMoss)
+        if ((matNameLower.Contains("graffitioutline") || matNameLower.Contains("graffitisprites"))
+            && existingImg is null)
+        {
+            matBuilder.WithBaseColor(new Vector4(0.4f, 0.65f, 0.42f, 0.0f))
+                .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
+            return;
+        }
+
+        // Special Case B: ShadowLap eye-outline mask card (Flipbook Eye Lines Tex stores crisp outline in Red channel on black)
+        if (hTex.TryGetValue("Flipbook Eye Lines Tex", out var lineTex))
+        {
+            try
+            {
+                var linePng = MaterialTextureConverter.Encode(new FMaterialTexture(lineTex), options);
+                if (linePng is { Length: > 0 })
+                {
+                    using var src = SixLabors.ImageSharp.Image.Load<Rgba32>(linePng);
+                    for (int y = 0; y < src.Height; y++)
+                    {
+                        for (int x = 0; x < src.Width; x++)
+                        {
+                            byte mask = src[x, y].R;
+                            src[x, y] = new Rgba32(18, 12, 28, mask);
+                        }
+                    }
+                    using var ms = new MemoryStream();
+                    src.SaveAsPng(ms);
+                    ImageBuilder outLines = ms.ToArray();
+                    outLines.Name = $"{sectionRawMat.Name}_BakedEye";
+                    matBuilder.WithBaseColor(Vector4.One)
+                        .WithChannelImage(KnownChannel.BaseColor, outLines)
+                        .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
+                }
+            }
+            catch { }
+            return;
+        }
+
+        // Special Case C: Procedural Slurp Head with UV1-separated dark eyes & mouth (Companion_BandSoda MI_BandSoda_Head)
+        if (hVec.TryGetValue("InnerColor_Eyes", out var slurpEyeIn)
+            && hVec.TryGetValue("OuterColor", out var slurpOuter)
+            && lod.ExtraUvs.Length > 0)
+        {
+            try
+            {
+                var outerRgb = LinearToSrgbEye(slurpOuter);
+                var innerRgb = hVec.TryGetValue("InnerColor", out var si) ? LinearToSrgbEye(si) : outerRgb * 0.55f;
+                var headRgb = Vector3.Lerp(innerRgb, outerRgb, 0.65f);
+                var eyeInRgb = LinearToSrgbEye(slurpEyeIn);
+                var eyeOutRgb = hVec.TryGetValue("OuterColor_Eyes", out var seo) ? LinearToSrgbEye(seo) : eyeInRgb;
+                var eyeRgb = Vector3.Lerp(eyeInRgb, eyeOutRgb, 0.28f);
+                var mouthRgb = hVec.TryGetValue("MouthColor", out var sm) ? LinearToSrgbEye(sm) : innerRgb * 0.6f;
+
+                static Rgba32 ToRgba(Vector3 c, byte a) => new(
+                    (byte)Math.Clamp(c.X * 255f, 0f, 255f),
+                    (byte)Math.Clamp(c.Y * 255f, 0f, 255f),
+                    (byte)Math.Clamp(c.Z * 255f, 0f, 255f),
+                    a
+                );
+
+                const int sz = 512;
+                using var slurpImg = new Image<Rgba32>(sz, sz, ToRgba(headRgb, 224));
+                using var slurpEm = new Image<Rgba32>(sz, sz, ToRgba(headRgb * 0.45f, 255));
+                var extraUv1 = lod.ExtraUvs[0];
+                for (int f = 0; f < section.NumFaces; f++)
+                {
+                    int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                    int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                    int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+                    var e0 = (Vector2)extraUv1[i0];
+                    var e1 = (Vector2)extraUv1[i1];
+                    var e2 = (Vector2)extraUv1[i2];
+                    float avgV = (e0.Y + e1.Y + e2.Y) / 3f;
+                    bool isEyeTile = avgV < -0.02f; // u0_v-1 = eyes!
+                    bool isMouthTile = avgV >= -0.02f && avgV < 0.98f; // u0_v0 / zero = mouth!
+                    if (!isEyeTile && !isMouthTile) continue;
+
+                    var fillCol = isEyeTile ? ToRgba(eyeRgb, 255) : ToRgba(mouthRgb, 255);
+                    var emCol = isEyeTile ? new Rgba32(0, 0, 0, 255) : ToRgba(mouthRgb * 0.2f, 255);
+
+                    var u0a = (Vector2)lod.Vertices[i0].Uv;
+                    var u0b = (Vector2)lod.Vertices[i1].Uv;
+                    var u0c = (Vector2)lod.Vertices[i2].Uv;
+                    float ax = u0a.X * (sz - 1), ay = u0a.Y * (sz - 1);
+                    float bx = u0b.X * (sz - 1), by = u0b.Y * (sz - 1);
+                    float cx = u0c.X * (sz - 1), cy = u0c.Y * (sz - 1);
+                    float denom = (by - cy) * (ax - cx) + (cx - bx) * (ay - cy);
+                    if (MathF.Abs(denom) < 1e-4f) continue;
+                    float invDenom = 1f / denom;
+                    int minX = Math.Clamp((int)MathF.Floor(MathF.Min(ax, MathF.Min(bx, cx))) - 1, 0, sz - 1);
+                    int maxX = Math.Clamp((int)MathF.Ceiling(MathF.Max(ax, MathF.Max(bx, cx))) + 1, 0, sz - 1);
+                    int minY = Math.Clamp((int)MathF.Floor(MathF.Min(ay, MathF.Min(by, cy))) - 1, 0, sz - 1);
+                    int maxY = Math.Clamp((int)MathF.Ceiling(MathF.Max(ay, MathF.Max(by, cy))) + 1, 0, sz - 1);
+                    for (int py = minY; py <= maxY; py++)
+                    {
+                        for (int px = minX; px <= maxX; px++)
+                        {
+                            float w0 = ((by - cy) * (px - cx) + (cx - bx) * (py - cy)) * invDenom;
+                            float w1 = ((cy - ay) * (px - cx) + (ax - cx) * (py - cy)) * invDenom;
+                            float w2 = 1f - w0 - w1;
+                            if (w0 < -0.02f || w1 < -0.02f || w2 < -0.02f) continue;
+                            slurpImg[px, py] = fillCol;
+                            slurpEm[px, py] = emCol;
+                        }
+                    }
+                }
+
+                using var ms = new MemoryStream();
+                slurpImg.SaveAsPng(ms);
+                ImageBuilder bImg = ms.ToArray();
+                bImg.Name = $"{sectionRawMat.Name}_BakedSlurp";
+
+                using var ems = new MemoryStream();
+                slurpEm.SaveAsPng(ems);
+                ImageBuilder eImg = ems.ToArray();
+                eImg.Name = $"{sectionRawMat.Name}_BakedSlurpEmissive";
+
+                matBuilder.WithBaseColor(Vector4.One)
+                    .WithChannelImage(KnownChannel.BaseColor, bImg)
+                    .WithChannelImage(KnownChannel.Emissive, eImg)
+                    .WithEmissive(Vector3.One, 0.75f)
+                    .WithMetallicRoughness(0.05f, 0.12f)
+                    .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
+            }
+            catch { }
+            return;
+        }
+
+        if (!isNamedEye) return;
 
         // Compute section UV0 islands (handles single full-UV eyes and Fortnite's stacked R/L eye UV boxes)
         float uMin = float.MaxValue, uMax = float.MinValue, vMin = float.MaxValue, vMax = float.MinValue;
@@ -7138,6 +8584,99 @@ public static class Program
             }
         }
         if (uMax <= uMin || vMax <= vMin) return;
+
+        // Case 0A: Visor / Screen Flipbook Eyes with UV0 only (Companion_AutoMeow Kyo -> M_AutoMeow_Eyes)
+        if (hTex.TryGetValue("Flipbook.EyesTexture", out var visorEyesTex) && lod.ExtraUvs.Length == 0)
+        {
+            try
+            {
+                var fbPng = MaterialTextureConverter.Encode(new FMaterialTexture(visorEyesTex), options);
+                if (fbPng is { Length: > 0 })
+                {
+                    using var fbImg = SixLabors.ImageSharp.Image.Load<Rgba32>(fbPng);
+                    int rows = Math.Clamp((int)MathF.Round(hScal.TryGetValue("Flipbook.EyesRowCount", out var r) ? r : 3f), 1, 8);
+                    int cols = Math.Clamp((int)MathF.Round(hScal.TryGetValue("Flipbook.EyesColumnCount", out var c) ? c : 3f), 1, 8);
+                    int cellIdx = 0;
+                    if (hVec.TryGetValue("Flipbook.EyesRemap_0-3", out var er))
+                        cellIdx = Math.Clamp((int)MathF.Round(er.R), 0, rows * cols - 1);
+                    int cCol = cellIdx % cols;
+                    int cRow = (cellIdx / cols) % rows;
+
+                    var eyeGlowRgb = hVec.TryGetValue("EyeTintColor", out var et) ? LinearToSrgbEye(et) : new Vector3(0.55f, 1f, 1f);
+                    var visorBgRgb = hVec.TryGetValue("Visor_MaskTintColor", out var vt) ? LinearToSrgbEye(vt) * 0.16f : new Vector3(0.02f, 0.06f, 0.12f);
+
+                    const int sz = 1024;
+                    var bgRgba = new Rgba32(
+                        (byte)Math.Clamp(visorBgRgb.X * 255f, 0f, 255f),
+                        (byte)Math.Clamp(visorBgRgb.Y * 255f, 0f, 255f),
+                        (byte)Math.Clamp(visorBgRgb.Z * 255f, 0f, 255f),
+                        255);
+                    using var outBase = new Image<Rgba32>(sz, sz, bgRgba);
+                    using var outEm = new Image<Rgba32>(sz, sz, new Rgba32(0, 0, 0, 255));
+
+                    int x0 = Math.Clamp((int)MathF.Floor(uMin * sz), 0, sz - 1);
+                    int x1 = Math.Clamp((int)MathF.Ceiling(uMax * sz), 0, sz - 1);
+                    int y0 = Math.Clamp((int)MathF.Floor(vMin * sz), 0, sz - 1);
+                    int y1 = Math.Clamp((int)MathF.Ceiling(vMax * sz), 0, sz - 1);
+                    float uSpanBox = MathF.Max(uMax - uMin, 0.01f);
+                    float vSpanBox = MathF.Max(vMax - vMin, 0.01f);
+
+                    for (int py = y0; py <= y1; py++)
+                    {
+                        float v = (py + 0.5f) / sz;
+                        float lv = (v - vMin) / vSpanBox;
+                        // Fit crisp glowing eyes centered vertically inside the visor strip
+                        float cellV = (lv - 0.5f) * 0.72f + 0.5f;
+                        if (cellV < 0f || cellV > 1f) continue;
+
+                        for (int px = x0; px <= x1; px++)
+                        {
+                            float u = (px + 0.5f) / sz;
+                            float lu = (u - uMin) / uSpanBox;
+                            float cellU = (lu - 0.5f) * 1.15f + 0.5f;
+                            if (cellU < 0f || cellU > 1f) continue;
+
+                            float su = (cCol + cellU) / cols;
+                            float sv = (cRow + cellV) / rows;
+                            var sp = SampleBilinear(fbImg, su, sv);
+                            float mask = (sp.A / 255f) * (Math.Max(sp.R, Math.Max(sp.G, sp.B)) / 255f);
+                            if (mask < 0.03f) continue;
+
+                            var col = Vector3.Lerp(visorBgRgb, eyeGlowRgb, Math.Clamp(mask * 1.25f, 0f, 1f));
+                            outBase[px, py] = new Rgba32(
+                                (byte)Math.Clamp(col.X * 255f, 0f, 255f),
+                                (byte)Math.Clamp(col.Y * 255f, 0f, 255f),
+                                (byte)Math.Clamp(col.Z * 255f, 0f, 255f),
+                                255);
+                            var emCol = eyeGlowRgb * Math.Clamp(mask * 1.15f, 0f, 1f);
+                            outEm[px, py] = new Rgba32(
+                                (byte)Math.Clamp(emCol.X * 255f, 0f, 255f),
+                                (byte)Math.Clamp(emCol.Y * 255f, 0f, 255f),
+                                (byte)Math.Clamp(emCol.Z * 255f, 0f, 255f),
+                                255);
+                        }
+                    }
+
+                    using var ms = new MemoryStream();
+                    outBase.SaveAsPng(ms);
+                    ImageBuilder bakedVisor = ms.ToArray();
+                    bakedVisor.Name = $"{sectionRawMat.Name}_BakedEye";
+
+                    using var ems = new MemoryStream();
+                    outEm.SaveAsPng(ems);
+                    ImageBuilder bakedVisorEm = ems.ToArray();
+                    bakedVisorEm.Name = $"{sectionRawMat.Name}_BakedEyeEmissive";
+
+                    matBuilder.WithBaseColor(Vector4.One)
+                        .WithChannelImage(KnownChannel.BaseColor, bakedVisor)
+                        .WithChannelImage(KnownChannel.Emissive, bakedVisorEm)
+                        .WithEmissive(Vector3.One, 1.45f)
+                        .WithMetallicRoughness(0.15f, 0.08f);
+                }
+            }
+            catch { }
+            return;
+        }
 
         var islands = new List<(float U0, float U1, float V0, float V1)>();
         float uSpan = uMax - uMin;
@@ -7463,6 +9002,115 @@ public static class Program
                     matBuilder.WithBaseColor(Vector4.One);
                     matBuilder.WithChannelImage(KnownChannel.BaseColor, tintedEye);
                     matBuilder.WithMetallicRoughness(0.0f, 0.12f);
+                }
+                catch { }
+                return;
+            }
+            else if (!tintIsMeaningful && baseContent is not null && !baseContent.Value.IsEmpty)
+            {
+                // Already-painted companion eyes with near-white EyeTintColor (e.g. Companion_HeadWhale):
+                // reset any accidental dark tint factor so the eyes remain bright and crisp!
+                matBuilder.WithBaseColor(Vector4.One);
+                matBuilder.WithMetallicRoughness(0.0f, 0.12f);
+                return;
+            }
+        }
+
+        // Case 3: Emissive-driven Companion Eyes (Companion_LavaRex, Companion_DustyWing, Companion_RareKrow)
+        // where BaseColor is flat white or dead black and the actual glowing irises/orbs live in the Emissive texture!
+        if (hTex.TryGetValue("Emissive", out var emEyeTex))
+        {
+            FLinearColor emTintRaw = new(1f, 0.35f, 0.05f, 1f);
+            bool hasEmTint = false;
+            if (hVec.TryGetValue("AdvancedEmissiveColor", out var aec) && (aec.R + aec.G + aec.B) > 0.05f)
+            {
+                emTintRaw = aec;
+                hasEmTint = true;
+            }
+            else if (hVec.TryGetValue("EmissiveTint2", out var et2) && (et2.R + et2.G + et2.B) > 0.05f)
+            {
+                emTintRaw = et2;
+                hasEmTint = true;
+            }
+            else if (hVec.TryGetValue("EmissiveTint", out var et1) && (et1.R + et1.G + et1.B) > 0.05f)
+            {
+                emTintRaw = et1;
+                hasEmTint = true;
+            }
+
+            if (hasEmTint)
+            {
+                try
+                {
+                    var emPng = MaterialTextureConverter.Encode(new FMaterialTexture(emEyeTex), options);
+                    var baseContent = matBuilder.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage?.Content;
+                    if (emPng is { Length: > 0 } && baseContent is not null && !baseContent.Value.IsEmpty)
+                    {
+                        using var emImg = SixLabors.ImageSharp.Image.Load<Rgba32>(emPng);
+                        using var baseImg = SixLabors.ImageSharp.Image.Load<Rgba32>(baseContent.Value.Content.Span);
+                        int bw = baseImg.Width;
+                        int bh = baseImg.Height;
+
+                        float maxLin = MathF.Max(1f, MathF.Max(emTintRaw.R, MathF.Max(emTintRaw.G, emTintRaw.B)));
+                        var emColorSrgb = new Vector3(
+                            MathF.Pow(Math.Clamp(emTintRaw.R / maxLin, 0f, 1f), 1f / 2.2f),
+                            MathF.Pow(Math.Clamp(emTintRaw.G / maxLin, 0f, 1f), 1f / 2.2f),
+                            MathF.Pow(Math.Clamp(emTintRaw.B / maxLin, 0f, 1f), 1f / 2.2f)
+                        );
+                        // Also blend subtle yellow-hot core for fiery eyes (LavaRex / DustyWing)
+                        var hotCoreSrgb = Vector3.Lerp(emColorSrgb, new Vector3(1f, 0.92f, 0.45f), 0.55f);
+                        using var outEmImg = new Image<Rgba32>(bw, bh, new Rgba32(0, 0, 0, 255));
+
+                        int x0 = Math.Clamp((int)MathF.Floor(uMin * bw) - 2, 0, bw - 1);
+                        int x1 = Math.Clamp((int)MathF.Ceiling(uMax * bw) + 2, 0, bw - 1);
+                        int y0 = Math.Clamp((int)MathF.Floor(vMin * bh) - 2, 0, bh - 1);
+                        int y1 = Math.Clamp((int)MathF.Ceiling(vMax * bh) + 2, 0, bh - 1);
+
+                        for (int py = y0; py <= y1; py++)
+                        {
+                            int ey = Math.Clamp((int)((long)py * emImg.Height / bh), 0, emImg.Height - 1);
+                            for (int px = x0; px <= x1; px++)
+                            {
+                                int ex = Math.Clamp((int)((long)px * emImg.Width / bw), 0, emImg.Width - 1);
+                                var ep = emImg[ex, ey];
+                                float mask = (0.299f * ep.R + 0.587f * ep.G + 0.114f * ep.B) / 255f;
+                                // Dark pupil/shadow around glowing iris/orb stays deep dark charcoal!
+                                var glowCol = mask > 0.72f
+                                    ? Vector3.Lerp(emColorSrgb, hotCoreSrgb, Math.Clamp((mask - 0.72f) / 0.28f, 0f, 1f))
+                                    : emColorSrgb * Math.Clamp(mask * 1.35f, 0f, 1f);
+                                // Dark base behind emissive eye mask so bright white Diffuse (LavaRex) doesn't wash out pupils!
+                                var darkSclera = new Vector3(0.06f, 0.03f, 0.02f);
+                                var finalBase = Vector3.Lerp(darkSclera, glowCol, Math.Clamp(mask * 1.25f, 0f, 1f));
+                                baseImg[px, py] = new Rgba32(
+                                    (byte)Math.Clamp(finalBase.X * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(finalBase.Y * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(finalBase.Z * 255f, 0f, 255f),
+                                    255);
+                                var finalEm = glowCol * Math.Clamp(mask, 0f, 1f);
+                                outEmImg[px, py] = new Rgba32(
+                                    (byte)Math.Clamp(finalEm.X * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(finalEm.Y * 255f, 0f, 255f),
+                                    (byte)Math.Clamp(finalEm.Z * 255f, 0f, 255f),
+                                    255);
+                            }
+                        }
+
+                        using var ms = new MemoryStream();
+                        baseImg.SaveAsPng(ms);
+                        ImageBuilder bakedBase = ms.ToArray();
+                        bakedBase.Name = $"{sectionRawMat.Name}_BakedEye";
+
+                        using var ems = new MemoryStream();
+                        outEmImg.SaveAsPng(ems);
+                        ImageBuilder bakedEm = ems.ToArray();
+                        bakedEm.Name = $"{sectionRawMat.Name}_BakedEyeEmissive";
+
+                        matBuilder.WithBaseColor(Vector4.One)
+                            .WithChannelImage(KnownChannel.BaseColor, bakedBase)
+                            .WithChannelImage(KnownChannel.Emissive, bakedEm)
+                            .WithEmissive(Vector3.One, 1.55f)
+                            .WithMetallicRoughness(0.0f, 0.12f);
+                    }
                 }
                 catch { }
             }
@@ -9602,15 +11250,19 @@ public static class Program
             }
         }
 
-        // 4. Glider -> OpenSound, CloseSound, ThrustLoopSound + DataList + ParachutePrefabClass
+        // 4. Glider -> OpenSound, OpenFrontEndSound, CloseSound, ThrustLoopSound, ThrustStartSound + DataList + ParachutePrefabClass
         if (exportType.Contains("Glider", StringComparison.OrdinalIgnoreCase))
         {
             foreach (var (prop, role, lbl, loop) in new[]
             {
                 ("OpenSound", "open", "Despliegue", false),
+                ("OpenFrontEndSound", "open", "Despliegue", false),
+                ("OpenSound3P", "open", "Despliegue", false),
                 ("ThrustLoopSound", "loop", "Planeo", true),
+                ("ThrustLoopSound3P", "loop", "Planeo", true),
+                ("ThrustStartSound", "open", "Impulso inicial", false),
                 ("CloseSound", "close", "Cierre", false),
-                ("OpenSound3P", "open", "Despliegue", false)
+                ("CloseSound3P", "close", "Cierre", false)
             })
             {
                 if (TryLoadReferencedObject<UObject>(rootObj, prop, out var sObj) && sObj is not null)
@@ -9628,6 +11280,43 @@ public static class Program
                 {
                     if (exp.Name.StartsWith("Default__", StringComparison.OrdinalIgnoreCase))
                         ScanPropertiesForSounds(exp.Properties, "open", "Despliegue", 0f, false, 0);
+                }
+            }
+            // Fallback: scan /Sounds/Gliders/<stem>/ when a glider stores audio via DataTable/Cue outside root props
+            if (results.Count == 0)
+            {
+                var gStem = ExtractCosmeticStem(rootObj.Name).ToLowerInvariant();
+                if (gStem.Length >= 4)
+                {
+                    foreach (var k in provider.Files.Keys)
+                    {
+                        if (results.Count >= 6) break;
+                        if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                        var kn = k.Replace('\\', '/').ToLowerInvariant();
+                        if (!kn.Contains("/sounds/gliders/") || !kn.Contains(gStem)) continue;
+                        try
+                        {
+                            var pkgPath = k[..^7].Replace('\\', '/');
+                            if (provider.TryLoadPackage(pkgPath, out var spkg))
+                            {
+                                foreach (var se in spkg.GetExports())
+                                {
+                                    if (se is USoundWave or USoundCue or UMetaUSoundSource)
+                                    {
+                                        var sn = se.Name.ToLowerInvariant();
+                                        var role = sn.Contains("close") ? "close"
+                                            : (sn.Contains("loop") || sn.Contains("thrust")) ? "loop"
+                                            : "open";
+                                        var lbl = role == "close" ? "Cierre"
+                                            : role == "loop" ? "Planeo"
+                                            : "Despliegue";
+                                        AddSoundObject(se, role, lbl, 0f, role == "loop");
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
                 }
             }
         }
@@ -10840,6 +12529,506 @@ public static class Program
 
         WriteJson(new { ok = true, asset = assetInfo, matches });
         return 0;
+    }
+
+    private static int HandleAuditCompanions(BridgeRequest req)
+    {
+        using var provider = OpenProvider(req, loadMappings: true, enableOnDemand: true);
+        provider.LoadVirtualPaths();
+
+        var companionFiles = provider.Files.Keys
+            .Where(k => k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase))
+            .Where(k =>
+            {
+                var n = k.Replace('\\', '/');
+                var fn = Path.GetFileNameWithoutExtension(n);
+                return (n.Contains("CosmeticCompanions/", StringComparison.OrdinalIgnoreCase)
+                        && fn.StartsWith("Companion_", StringComparison.OrdinalIgnoreCase))
+                    || fn.StartsWith("PetCarrier_", StringComparison.OrdinalIgnoreCase);
+            })
+            .OrderBy(k => k, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        var meshExportOpts = new ExportOptions(
+            meshFormat: EMeshFormat.Gltf2,
+            meshQuality: EMeshQuality.Highest,
+            textureFormat: ETextureFormat.Png,
+            exportMaterials: true,
+            exportMorphTargets: false
+        );
+        var exportSession = new ExportSession(meshExportOpts);
+        var materialFormat = new GltfMaterialFormat(meshExportOpts, exportSession);
+
+        var issues = new List<object>();
+        var allEyeMats = new List<object>();
+        var allSections = new List<object>();
+        int totalCompanions = 0;
+        int totalMeshes = 0;
+        int totalSections = 0;
+
+        static string GetParentChain(UMaterialInterface? start)
+        {
+            var names = new List<string>();
+            var cur = start;
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int d = 0; d < 7 && cur is not null; d++)
+            {
+                if (!seen.Add(cur.GetPathName())) break;
+                names.Add(cur.Name);
+                if (cur is UMaterialInstance mi && mi.Parent is not null && !mi.Parent.IsNull)
+                {
+                    try { mi.Parent.TryLoad<UMaterialInterface>(out cur); } catch { cur = null; }
+                }
+                else break;
+            }
+            return string.Join(" -> ", names);
+        }
+
+        static (bool IsUniformWhiteOrFlat, float AvgLum, float Spread, float BoxAvgLum, float BoxSpread) InspectImageUniformity(
+            ImageBuilder? img, float u0, float v0, float u1, float v1)
+        {
+            if (img is null || img.Content.IsEmpty) return (true, 1f, 0f, 1f, 0f);
+            try
+            {
+                using var pic = SixLabors.ImageSharp.Image.Load<SixLabors.ImageSharp.PixelFormats.Rgba32>(img.Content.Content.Span);
+                int stepX = Math.Max(1, pic.Width / 24);
+                int stepY = Math.Max(1, pic.Height / 24);
+                float minLum = 1f, maxLum = 0f, sumLum = 0f;
+                int cnt = 0;
+                for (int y = 0; y < pic.Height; y += stepY)
+                {
+                    for (int x = 0; x < pic.Width; x += stepX)
+                    {
+                        var p = pic[x, y];
+                        float l = (0.299f * p.R + 0.587f * p.G + 0.114f * p.B) / 255f;
+                        if (l < minLum) minLum = l;
+                        if (l > maxLum) maxLum = l;
+                        sumLum += l;
+                        cnt++;
+                    }
+                }
+                float avg = cnt > 0 ? sumLum / cnt : 1f;
+                float spread = maxLum - minLum;
+
+                // Also inspect specifically inside the section's UV0 bounding box!
+                int bx0 = Math.Clamp((int)MathF.Floor(u0 * pic.Width), 0, pic.Width - 1);
+                int bx1 = Math.Clamp((int)MathF.Ceiling(u1 * pic.Width), 0, pic.Width - 1);
+                int by0 = Math.Clamp((int)MathF.Floor(v0 * pic.Height), 0, pic.Height - 1);
+                int by1 = Math.Clamp((int)MathF.Ceiling(v1 * pic.Height), 0, pic.Height - 1);
+                float bMin = 1f, bMax = 0f, bSum = 0f;
+                int bCnt = 0;
+                int bStepX = Math.Max(1, (bx1 - bx0) / 20);
+                int bStepY = Math.Max(1, (by1 - by0) / 20);
+                for (int y = by0; y <= by1; y += bStepY)
+                {
+                    for (int x = bx0; x <= bx1; x += bStepX)
+                    {
+                        var p = pic[x, y];
+                        float l = (0.299f * p.R + 0.587f * p.G + 0.114f * p.B) / 255f;
+                        if (l < bMin) bMin = l;
+                        if (l > bMax) bMax = l;
+                        bSum += l;
+                        bCnt++;
+                    }
+                }
+                float bAvg = bCnt > 0 ? bSum / bCnt : avg;
+                float bSpread = bCnt > 0 ? (bMax - bMin) : spread;
+
+                return ((spread < 0.04f && avg > 0.88f) || (bSpread < 0.05f && bAvg > 0.86f), avg, spread, bAvg, bSpread);
+            }
+            catch
+            {
+                return (false, 0.5f, 0.5f, 0.5f, 0.5f);
+            }
+        }
+
+        void AuditMeshLod<TVertex>(
+            string cid,
+            string meshName,
+            MeshLodDto<TVertex> lod,
+            Dictionary<int, UMaterialInterface> overrides,
+            VariantApplicationState variantState,
+            Dictionary<string, MaterialBuilder> matCache,
+            bool isSkinned) where TVertex : struct, IMeshVertex
+        {
+            for (int si = 0; si < lod.Sections.Length; si++)
+            {
+                var section = lod.Sections[si];
+                var slot = lod.Owner.GetMaterial(section);
+                overrides.TryGetValue(section.MaterialIndex, out var overrideMat);
+
+                UMaterialInterface? rawMat = overrideMat;
+                if (rawMat is null && slot?.Material is { } sr && !sr.IsNull)
+                {
+                    try { sr.TryLoad<UMaterialInterface>(out rawMat); } catch { }
+                }
+                if (rawMat is not null)
+                {
+                    var sw = variantState.TrySwapMaterial(rawMat);
+                    if (sw is not null) rawMat = sw;
+                }
+                if (IsHiddenCullMaterial(rawMat)) continue;
+                totalSections++;
+
+                var mb = BuildPbrMaterial(overrideMat, slot, $"Slot_{si}", variantState, meshExportOpts, exportSession, materialFormat, matCache);
+                if (isSkinned && lod.ExtraUvs.Length > 0 && rawMat is not null)
+                    TryBakeFlipbookFaceOntoMaterial(rawMat, mb, lod, section, meshExportOpts);
+                if (isSkinned && rawMat is not null)
+                    TryBakeCompanionEyeMaterial(rawMat, mb, lod, section, meshExportOpts, null);
+
+                var baseCh = mb.GetChannel(KnownChannel.BaseColor);
+                var baseImg = baseCh?.Texture?.PrimaryImage;
+                bool hasBaseTex = baseImg is not null && !baseImg.Content.IsEmpty;
+                Vector4 baseCol = Vector4.One;
+                if (baseCh is not null && baseCh.Parameters.TryGetValue(KnownProperty.RGBA, out var rgbaObj))
+                {
+                    baseCol = (Vector4)rgbaObj;
+                }
+                var matName = rawMat?.Name ?? mb.Name;
+                var lower = matName.ToLowerInvariant();
+                var parentChain = GetParentChain(rawMat);
+                var parentLower = parentChain.ToLowerInvariant();
+                bool isEye = lower.Contains("eye") || lower.Contains("iris") || lower.Contains("pupil")
+                    || lower.Contains("cornea") || parentLower.Contains("eye");
+                bool isTransparentIntentional = mb.AlphaMode == SharpGLTF.Materials.AlphaMode.BLEND && baseCol.W < 0.35f;
+
+                float u0 = float.MaxValue, u1 = float.MinValue, v0 = float.MaxValue, v1 = float.MinValue;
+                float eu0 = float.MaxValue, eu1 = float.MinValue, ev0 = float.MaxValue, ev1 = float.MinValue;
+                for (int f = 0; f < section.NumFaces; f++)
+                {
+                    for (int k = 0; k < 3; k++)
+                    {
+                        var vIdx = lod.Indices[section.FirstIndex + f * 3 + k];
+                        var uv = (Vector2)lod.Vertices[vIdx].Uv;
+                        if (uv.X < u0) u0 = uv.X; if (uv.X > u1) u1 = uv.X;
+                        if (uv.Y < v0) v0 = uv.Y; if (uv.Y > v1) v1 = uv.Y;
+                        if (lod.ExtraUvs.Length > 0)
+                        {
+                            var euv = (Vector2)lod.ExtraUvs[0][vIdx];
+                            if (euv.X < eu0) eu0 = euv.X; if (euv.X > eu1) eu1 = euv.X;
+                            if (euv.Y < ev0) ev0 = euv.Y; if (euv.Y > ev1) ev1 = euv.Y;
+                        }
+                    }
+                }
+
+                bool isFlatWhiteTex;
+                float avgLum;
+                float spread;
+                float boxAvgLum;
+                float boxSpread;
+                if (hasBaseTex)
+                {
+                    (isFlatWhiteTex, avgLum, spread, boxAvgLum, boxSpread) = InspectImageUniformity(baseImg, u0, v0, u1, v1);
+                }
+                else
+                {
+                    isFlatWhiteTex = true;
+                    avgLum = (baseCol.X + baseCol.Y + baseCol.Z) / 3f;
+                    spread = 0f;
+                    boxAvgLum = avgLum;
+                    boxSpread = 0f;
+                }
+
+                bool isFlatWhiteColor = !hasBaseTex && !isTransparentIntentional
+                    && baseCol.X > 0.90f && baseCol.Y > 0.90f && baseCol.Z > 0.90f;
+
+                var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+                var hVec = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+                var hScal = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+                if (rawMat is UMaterialInstanceConstant)
+                    CollectMaterialInstanceChainParams(rawMat, hTex, hVec, hScal);
+
+                bool hasSpecialTexOrParam = hTex.Keys.Any(k =>
+                    k.Contains("eye", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("pupil", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("iris", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("flipbook", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("fb_", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("brow", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("mouth", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("face", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("dfl", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("visor", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("fx2", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("custom color", StringComparison.OrdinalIgnoreCase)
+                    || k.Contains("pattern", StringComparison.OrdinalIgnoreCase))
+                    || parentLower.Contains("flipbook")
+                    || parentLower.Contains("anime")
+                    || parentLower.Contains("toon")
+                    || parentLower.Contains("slurp")
+                    || parentLower.Contains("whisker");
+
+                bool flagged = (!hasBaseTex && !isTransparentIntentional)
+                    || (hasBaseTex && isFlatWhiteTex && !isTransparentIntentional)
+                    || (isEye && !isTransparentIntentional && (!hasBaseTex || boxSpread < 0.10f));
+
+                var entry = new
+                {
+                    cid,
+                    mesh = meshName,
+                    mat = matName,
+                    parents = parentChain,
+                    isEye,
+                    hasSpecialTexOrParam,
+                    flagged,
+                    hasBaseTex,
+                    baseImg = baseImg?.Name,
+                    isFlatWhiteTex,
+                    isFlatWhiteColor,
+                    avgLum = MathF.Round(avgLum, 2),
+                    spread = MathF.Round(spread, 2),
+                    boxAvgLum = MathF.Round(boxAvgLum, 2),
+                    boxSpread = MathF.Round(boxSpread, 2),
+                    rgba = new[] { MathF.Round(baseCol.X, 2), MathF.Round(baseCol.Y, 2), MathF.Round(baseCol.Z, 2), MathF.Round(baseCol.W, 2) },
+                    alpha = mb.AlphaMode.ToString(),
+                    extraUvs = lod.ExtraUvs.Length,
+                    hasVCol = lod.VertexColors is { Length: > 0 },
+                    uvBox = new[] { MathF.Round(u0, 3), MathF.Round(v0, 3), MathF.Round(u1, 3), MathF.Round(v1, 3) },
+                    uv1Box = lod.ExtraUvs.Length > 0 ? new[] { MathF.Round(eu0, 3), MathF.Round(ev0, 3), MathF.Round(eu1, 3), MathF.Round(ev1, 3) } : null,
+                    texParams = hTex.Select(kv => $"{kv.Key}={kv.Value.Name}").ToList(),
+                    vecParams = hVec.Select(kv => $"{kv.Key}=({kv.Value.R:F2},{kv.Value.G:F2},{kv.Value.B:F2})").Take(24).ToList(),
+                    scalParams = hScal.Select(kv => $"{kv.Key}={kv.Value:F2}").Take(32).ToList()
+                };
+
+                allSections.Add(entry);
+                if (isEye) allEyeMats.Add(entry);
+                if (flagged) issues.Add(entry);
+            }
+        }
+
+        var filterIds = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(req.AssetPath))
+        {
+            foreach (var tok in req.AssetPath.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+                filterIds.Add(tok);
+        }
+        string? dumpDir = string.IsNullOrWhiteSpace(req.OutputDir) ? null : req.OutputDir;
+        if (dumpDir is not null) Directory.CreateDirectory(dumpDir);
+
+        foreach (var fileKey in companionFiles)
+        {
+            var pkgPath = fileKey[..^7].Replace('\\', '/');
+            var cid = Path.GetFileName(pkgPath);
+            if (cid.Contains("Test", StringComparison.OrdinalIgnoreCase)
+                || cid.Contains("Placeholder", StringComparison.OrdinalIgnoreCase)
+                || cid.Contains("Default", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (filterIds.Count > 0 && !filterIds.Contains(cid))
+                continue;
+
+            var rootObj = LoadRequestedObject(provider, pkgPath);
+            if (rootObj is null) continue;
+
+            var variantState = new VariantApplicationState();
+            var parts = CollectCosmeticMeshParts(rootObj, null, variantState);
+            if (parts.Count == 0) continue;
+            totalCompanions++;
+
+            var matCache = new Dictionary<string, MaterialBuilder>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var part in parts)
+            {
+                if (part.SkeletalMesh is not null)
+                {
+                    try
+                    {
+                        using var dto = new SkeletalMeshDto(part.SkeletalMesh, meshExportOpts);
+                        if (dto.LODs.Count == 0) continue;
+                        totalMeshes++;
+                        AuditMeshLod(cid, part.SkeletalMesh.Name, dto.LODs[0], part.MaterialOverrides, variantState, matCache, isSkinned: true);
+                        if (dumpDir is not null)
+                        {
+                            foreach (var mbItem in matCache.Values)
+                            {
+                                var bImg = mbItem.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage;
+                                if (bImg is null || bImg.Content.IsEmpty) continue;
+                                var bName = bImg.Name ?? mbItem.Name;
+                                if (bName.EndsWith("_BakedFace", StringComparison.Ordinal)
+                                    || bName.EndsWith("_BakedEye", StringComparison.Ordinal)
+                                    || bName.EndsWith("_BakedSlurp", StringComparison.Ordinal))
+                                {
+                                    try
+                                    {
+                                        using var pic = SixLabors.ImageSharp.Image.Load<Rgba32>(bImg.Content.Content.Span);
+                                        if (pic.Width > 512 || pic.Height > 512)
+                                            pic.Mutate(x => x.Resize(new ResizeOptions { Mode = ResizeMode.Max, Size = new Size(512, 512) }));
+                                        pic.SaveAsPng(Path.Combine(dumpDir, $"{SanitizeFileName(cid)}__{SanitizeFileName(bName)}.png"));
+                                    }
+                                    catch { }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+                else if (part.StaticMesh is not null)
+                {
+                    try
+                    {
+                        using var dto = new StaticMeshDto(part.StaticMesh, meshExportOpts);
+                        if (dto.LODs.Count == 0) continue;
+                        totalMeshes++;
+                        AuditMeshLod(cid, part.StaticMesh.Name, dto.LODs[0], part.MaterialOverrides, variantState, matCache, isSkinned: false);
+                    }
+                    catch { }
+                }
+            }
+        }
+
+        WriteJson(new
+        {
+            ok = true,
+            totalCompanions,
+            totalMeshes,
+            totalSections,
+            issueCount = issues.Count,
+            eyeMatCount = allEyeMats.Count,
+            issues,
+            allEyeMats,
+            allSections
+        });
+        return 0;
+    }
+
+    private static void DumpCompanionSectionDetails<TVertex>(
+        string cid,
+        MeshLodDto<TVertex> lod,
+        Dictionary<int, UMaterialInterface> overrides,
+        VariantApplicationState variantState,
+        ExportOptions opts,
+        string dumpRoot) where TVertex : struct, IMeshVertex
+    {
+        var cDir = Path.Combine(dumpRoot, cid);
+        Directory.CreateDirectory(cDir);
+        var sectionInfos = new List<object>();
+
+        for (int si = 0; si < lod.Sections.Length; si++)
+        {
+            var section = lod.Sections[si];
+            var slot = lod.Owner.GetMaterial(section);
+            overrides.TryGetValue(section.MaterialIndex, out var rawMat);
+            if (rawMat is null && slot?.Material is { } sr && !sr.IsNull)
+            {
+                try { sr.TryLoad<UMaterialInterface>(out rawMat); } catch { }
+            }
+            if (rawMat is not null)
+            {
+                var sw = variantState.TrySwapMaterial(rawMat);
+                if (sw is not null) rawMat = sw;
+            }
+            if (rawMat is null || IsHiddenCullMaterial(rawMat)) continue;
+
+            var hTex = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+            var hVec = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+            var hScal = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            if (rawMat is UMaterialInstanceConstant)
+                CollectMaterialInstanceChainParams(rawMat, hTex, hVec, hScal);
+
+            // Inspect UV1 tiles & VertexColor buckets per triangle!
+            var uv1Tiles = new Dictionary<string, int>();
+            var uv1TileUv0Boxes = new Dictionary<string, float[]>();
+            var vcolBuckets = new Dictionary<string, int>();
+            FColor[]? colors = lod.VertexColors is { Length: > 0 } ? lod.VertexColors[0].Colors : null;
+            var extraUv1 = lod.ExtraUvs.Length > 0 ? lod.ExtraUvs[0] : null;
+
+            for (int f = 0; f < section.NumFaces; f++)
+            {
+                int i0 = (int)lod.Indices[section.FirstIndex + f * 3 + 0];
+                int i1 = (int)lod.Indices[section.FirstIndex + f * 3 + 1];
+                int i2 = (int)lod.Indices[section.FirstIndex + f * 3 + 2];
+
+                var u0a = (Vector2)lod.Vertices[i0].Uv;
+                var u0b = (Vector2)lod.Vertices[i1].Uv;
+                var u0c = (Vector2)lod.Vertices[i2].Uv;
+                float u0Min = MathF.Min(u0a.X, MathF.Min(u0b.X, u0c.X));
+                float u0Max = MathF.Max(u0a.X, MathF.Max(u0b.X, u0c.X));
+                float v0Min = MathF.Min(u0a.Y, MathF.Min(u0b.Y, u0c.Y));
+                float v0Max = MathF.Max(u0a.Y, MathF.Max(u0b.Y, u0c.Y));
+
+                if (extraUv1 is not null)
+                {
+                    var e0 = (Vector2)extraUv1[i0];
+                    var e1 = (Vector2)extraUv1[i1];
+                    var e2 = (Vector2)extraUv1[i2];
+                    float avgU = (e0.X + e1.X + e2.X) / 3f;
+                    float avgV = (e0.Y + e1.Y + e2.Y) / 3f;
+                    string tileKey = (MathF.Abs(avgU) < 0.002f && MathF.Abs(avgV) < 0.002f)
+                        ? "zero"
+                        : $"u{(int)MathF.Floor(avgU)}_v{(int)MathF.Floor(avgV)}";
+                    uv1Tiles[tileKey] = uv1Tiles.GetValueOrDefault(tileKey) + 1;
+                    if (!uv1TileUv0Boxes.TryGetValue(tileKey, out var box))
+                    {
+                        uv1TileUv0Boxes[tileKey] = new[] { u0Min, v0Min, u0Max, v0Max };
+                    }
+                    else
+                    {
+                        if (u0Min < box[0]) box[0] = u0Min;
+                        if (v0Min < box[1]) box[1] = v0Min;
+                        if (u0Max > box[2]) box[2] = u0Max;
+                        if (v0Max > box[3]) box[3] = v0Max;
+                    }
+                }
+
+                if (colors is not null)
+                {
+                    float r = MathF.Round((colors[i0].R + colors[i1].R + colors[i2].R) / (3f * 255f) * 20f) / 20f;
+                    float g = MathF.Round((colors[i0].G + colors[i1].G + colors[i2].G) / (3f * 255f) * 20f) / 20f;
+                    float b = MathF.Round((colors[i0].B + colors[i1].B + colors[i2].B) / (3f * 255f) * 20f) / 20f;
+                    string ck = $"{r:F2},{g:F2},{b:F2}";
+                    vcolBuckets[ck] = vcolBuckets.GetValueOrDefault(ck) + 1;
+                }
+            }
+
+            // Dump key textures (resized <= 512px)
+            var savedTex = new List<string>();
+            foreach (var (pk, tex) in hTex)
+            {
+                var pkl = pk.ToLowerInvariant();
+                if (pkl.Contains("normal") || pkl.Contains("srm") || pkl.Contains("rough")
+                    || pkl.Contains("fuzz") || pkl.Contains("aniso") || pkl.Contains("thinfilm")
+                    || pkl.Contains("lut") || pkl.Contains("noise") || pkl.Contains("gradient"))
+                    continue;
+                if (pkl.Contains("diffuse") || pkl.Contains("color_lit") || pkl.Contains("eye")
+                    || pkl.Contains("pupil") || pkl.Contains("flipbook") || pkl.Contains("fb_")
+                    || pkl.Contains("brow") || pkl.Contains("mouth") || pkl.Contains("mask")
+                    || pkl.Contains("fx") || pkl.Contains("emissive") || pkl.Contains("visor")
+                    || pkl.Contains("dfl_map"))
+                {
+                    try
+                    {
+                        var bytes = MaterialTextureConverter.Encode(new FMaterialTexture(tex), opts);
+                        if (bytes is { Length: > 0 })
+                        {
+                            using var img = SixLabors.ImageSharp.Image.Load<Rgba32>(bytes);
+                            string dims = $"{img.Width}x{img.Height}";
+                            if (img.Width > 512 || img.Height > 512)
+                            {
+                                img.Mutate(x => x.Resize(new ResizeOptions { Mode = ResizeMode.Max, Size = new Size(512, 512) }));
+                            }
+                            var fname = $"{SanitizeFileName(rawMat.Name)}__{SanitizeFileName(pk)}__{SanitizeFileName(tex.Name)}.png";
+                            img.SaveAsPng(Path.Combine(cDir, fname));
+                            savedTex.Add($"{pk}={tex.Name} ({dims}) -> {fname}");
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            sectionInfos.Add(new
+            {
+                sectionIndex = si,
+                mat = rawMat.Name,
+                numFaces = section.NumFaces,
+                uv1Tiles,
+                uv1TileUv0Boxes = uv1TileUv0Boxes.ToDictionary(kv => kv.Key, kv => kv.Value.Select(v => MathF.Round(v, 3)).ToArray()),
+                topVCols = vcolBuckets.OrderByDescending(kv => kv.Value).Take(12).ToDictionary(kv => kv.Key, kv => kv.Value),
+                savedTex,
+                allVecs = hVec.ToDictionary(kv => kv.Key, kv => new[] { MathF.Round(kv.Value.R, 3), MathF.Round(kv.Value.G, 3), MathF.Round(kv.Value.B, 3), MathF.Round(kv.Value.A, 3) }),
+                allScalars = hScal.ToDictionary(kv => kv.Key, kv => MathF.Round(kv.Value, 3))
+            });
+        }
+
+        File.WriteAllText(Path.Combine(cDir, "details.json"), JsonSerializer.Serialize(sectionInfos, new JsonSerializerOptions { WriteIndented = true }));
     }
 
     public static string NormalizeAssetObjectPath(string raw)

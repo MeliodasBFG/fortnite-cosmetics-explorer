@@ -10,6 +10,10 @@ import {
   type CompanionEyeAnimMeta,
   type EmoteMetadata,
 } from './emoteEffectsEngine';
+import {
+  extractGliderEffectsMetadata,
+  type GliderEffectsMetadata,
+} from './gliderEffects';
 
 export interface SkinFacePoseBoneDelta {
   b: string;
@@ -57,6 +61,7 @@ export interface Loaded3DAsset {
   companionEmoteMetadata?: EmoteMetadata | null;
   companionEyeAnim?: CompanionEyeAnimMeta | null;
   skinFacePoses?: SkinFacePosesMap | null;
+  gliderEffects?: GliderEffectsMetadata | null;
 }
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -502,6 +507,7 @@ export async function parse3DBuffer(
     const companionEmoteMetadata = extractCompanionEmoteMetadata(gltf.scene);
     const companionEyeAnim = extractCompanionEyeAnim(gltf.scene);
     const skinFacePoses = extractSkinFacePoses(gltf.scene);
+    const gliderEffects = extractGliderEffectsMetadata(gltf.scene);
     const { group, meshCount, triangleCount } = normalizeLoadedScene(
       gltf.scene,
       Boolean(emoteMetadata) || Boolean(options?.preserveRealScale)
@@ -517,6 +523,9 @@ export async function parse3DBuffer(
     }
     if (skinFacePoses) {
       group.userData.skinFacePoses = skinFacePoses;
+    }
+    if (gliderEffects) {
+      group.userData.gliderEffects = gliderEffects;
     }
     const skeletonInfo = inspectSkeleton(group);
     const matInfo = inspectMaterialsAndTextures(group);
@@ -538,6 +547,7 @@ export async function parse3DBuffer(
       companionEmoteMetadata,
       companionEyeAnim,
       skinFacePoses,
+      gliderEffects,
     };
   }
 

@@ -52,11 +52,14 @@ import {
   PickaxeSwingVfxController,
   type PickaxeGeometryInfo,
 } from '../three/pickaxeSwingVfx';
+import { GliderEffectsController } from '../three/gliderEffects';
 import {
   captureThreePngDataUrl,
+  notifyForegroundAudioStart,
   type PngCaptureOptions,
   type StudioCaptureHandle,
 } from '../three/captureEngine';
+import { isTauriRuntime, tauriApi } from '../services/tauriApi';
 import { EmoteStatusBadge, SkinStatusBadge } from './ResourceStatusBadge';
 
 export type StudioBackdropTheme = 'dark' | 'neon' | 'light' | 'transparent';
@@ -155,6 +158,10 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   const standaloneSwingTimerRef = useRef<number>(0);
   const standalonePickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
   const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
+  const standaloneGliderVfxRef = useRef<GliderEffectsController | null>(null);
+  const standaloneGliderDeployTimerRef = useRef<number>(0);
+  const standaloneGliderDeployDurRef = useRef<number>(0.95);
+  const studioGliderAudioRef = useRef<HTMLAudioElement | null>(null);
   const standaloneKindRef = useRef<'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null>(null);
   const standaloneMixerRef = useRef<THREE.AnimationMixer | null>(null);
   const standaloneIdleActionRef = useRef<THREE.AnimationAction | null>(null);
@@ -391,14 +398,40 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
           }
           sa.rotation.set(pitch, yaw, roll);
         } else if (standaloneKindRef.current === 'glider') {
-          sa.rotation.set(0.08, Math.sin(elapsedTotal * 0.45) * 0.22, Math.sin(elapsedTotal * 1.1) * 0.05);
-          sa.position.y = Math.sin(elapsedTotal * 1.6) * 0.055;
+          if (standaloneGliderDeployTimerRef.current > 0) {
+            standaloneGliderDeployTimerRef.current = Math.max(0, standaloneGliderDeployTimerRef.current - dt);
+            const p = 1 - standaloneGliderDeployTimerRef.current / Math.max(0.2, standaloneGliderDeployDurRef.current);
+            const hasSkelDeploy = Boolean(standaloneActionsRef.current['GliderDeploy']);
+            if (!hasSkelDeploy) {
+              const c1 = 1.45;
+              const c3 = c1 + 1;
+              const e = 1 + c3 * Math.pow(Math.min(1, p * 1.15) - 1, 3) + c1 * Math.pow(Math.min(1, p * 1.15) - 1, 2);
+              const s = Math.max(0.2, 0.22 + 0.78 * e);
+              sa.scale.set(s, Math.max(0.32, s), s);
+            } else {
+              sa.scale.set(1, 1, 1);
+            }
+            const settle = 1 - Math.pow(1 - p, 3);
+            sa.rotation.set(
+              -0.3 * (1 - settle) + 0.08 * settle,
+              Math.sin(elapsedTotal * 0.45) * 0.22 * settle,
+              Math.sin(elapsedTotal * 1.1) * 0.05
+            );
+            sa.position.y = Math.sin(p * Math.PI) * 0.16 + Math.sin(elapsedTotal * 1.6) * 0.055 * settle;
+            if (standaloneGliderDeployTimerRef.current <= 0) sa.scale.set(1, 1, 1);
+          } else {
+            sa.scale.set(1, 1, 1);
+            sa.rotation.set(0.08, Math.sin(elapsedTotal * 0.45) * 0.22, Math.sin(elapsedTotal * 1.1) * 0.05);
+            sa.position.y = Math.sin(elapsedTotal * 1.6) * 0.055;
+          }
         } else {
+          sa.scale.set(1, 1, 1);
           sa.rotation.set(0, sa.rotation.y + dt * 0.38, 0);
           sa.position.y = 0;
         }
       }
       pickaxeVfxRef.current?.update(dt);
+      standaloneGliderVfxRef.current?.update(dt);
       controls.update();
       renderer.render(scene, camera);
     };
@@ -429,6 +462,12 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       standaloneActiveClipRef.current = 'LobbyIdle';
       pickaxeVfxRef.current?.dispose();
       pickaxeVfxRef.current = null;
+      standaloneGliderVfxRef.current?.dispose();
+      standaloneGliderVfxRef.current = null;
+      if (studioGliderAudioRef.current) {
+        studioGliderAudioRef.current.pause();
+        studioGliderAudioRef.current.src = '';
+      }
       mountedPropsRef.current?.cleanup();
       mountedPropsRef.current = null;
       mountedLockerRef.current?.cleanup();
@@ -632,8 +671,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             ? analyzePickaxeGeometry(standaloneAnchor, chosenEntry.cosmetic.name)
             : null;
 
-        // Play genuine LobbyIdle + enable CompanionEmote / extra clips + VFX + dilating puppy eyes!
-        if (chosenSlot === 'sidekick' && chosenEntry.asset.animations.length > 0) {
+        // Play genuine LobbyIdle + enable CompanionEmote / GliderDeploy / extra clips + VFX!
+        if ((chosenSlot === 'sidekick' || chosenSlot === 'glider') && chosenEntry.asset.animations.length > 0) {
           const sAnims = chosenEntry.asset.animations;
           const idleClip = sAnims.find((c) => c.name === 'LobbyIdle') ?? sAnims[0] ?? null;
           const sMixer = new THREE.AnimationMixer(cloned);
@@ -687,6 +726,27 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
           sMixer.update(0);
         }
 
+        if (chosenSlot === 'glider') {
+          standaloneGliderVfxRef.current?.dispose();
+          const gVfx = new GliderEffectsController(scene);
+          gVfx.attachToGlider(cloned, chosenEntry.asset.gliderEffects ?? null, chosenEntry.cosmetic.name);
+          standaloneGliderVfxRef.current = gVfx;
+          const depAct = standaloneActionsRef.current['GliderDeploy'];
+          let dur = 0.95;
+          if (depAct && standaloneMixerRef.current) {
+            dur = Math.max(0.85, Math.min(4.5, depAct.getClip().duration || 1.6));
+            standaloneIdleActionRef.current?.fadeOut(0.1);
+            depAct.reset().setEffectiveWeight(1).fadeIn(0.08).play();
+            standaloneMixerRef.current.update(0);
+          }
+          standaloneGliderDeployDurRef.current = dur;
+          standaloneGliderDeployTimerRef.current = dur;
+          gVfx.triggerDeploy(dur);
+        } else {
+          standaloneGliderVfxRef.current?.dispose();
+          standaloneGliderVfxRef.current = null;
+        }
+
         const pal = getRarityPalette(chosenEntry.cosmetic.rarityValue, chosenEntry.cosmetic.seriesColors);
         if (rimLightRef.current) rimLightRef.current.color.set(pal.accentHex);
         if (ringRef.current) {
@@ -704,6 +764,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       pickaxeName: lockerSources.pickaxe?.cosmetic.name,
       shoe: lockerSources.shoe?.asset ?? null,
       glider: lockerSources.glider?.asset ?? null,
+      gliderName: lockerSources.glider?.cosmetic.name,
       sidekick: lockerSources.sidekick?.asset ?? null,
       showPickaxe: lockerSources.showPickaxe !== false,
       showGlider: lockerSources.showGlider !== false,
@@ -748,6 +809,59 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       controls.update();
     }
   }, [isGliderShowcaseActive, skinSource.mode]);
+
+  // Trigger Glider Deploy animation + VFX + genuine deploy audio in Studio (works in both normal & fullscreen!)
+  const handleStudioDeployGlider = async () => {
+    const gliderCosmetic = lockerSources?.glider?.cosmetic;
+    if (!gliderCosmetic) return;
+
+    if (mountedLockerRef.current?.mountedSlots.glider) {
+      mountedLockerRef.current.triggerGliderDeploy();
+    } else if (standaloneKindRef.current === 'glider') {
+      const depAct = standaloneActionsRef.current['GliderDeploy'];
+      let dur = 0.95;
+      if (depAct && standaloneMixerRef.current) {
+        dur = Math.max(0.85, Math.min(4.5, depAct.getClip().duration || 1.6));
+        standaloneIdleActionRef.current?.fadeOut(0.1);
+        depAct.enabled = true;
+        depAct.paused = false;
+        depAct.setLoop(THREE.LoopOnce, 1);
+        depAct.clampWhenFinished = false;
+        depAct.reset().setEffectiveWeight(1).fadeIn(0.08).play();
+        standaloneMixerRef.current.update(0);
+        standaloneActiveClipRef.current = 'GliderDeploy';
+      }
+      standaloneGliderDeployDurRef.current = dur;
+      standaloneGliderDeployTimerRef.current = dur;
+      standaloneGliderVfxRef.current?.triggerDeploy(dur);
+    }
+
+    if (!isTauriRuntime()) return;
+    try {
+      const res = await tauriApi.resolveCosmeticAudio(gliderCosmetic.id);
+      const tracks = res.tracks || [];
+      const openTrack =
+        tracks.find(
+          (t) =>
+            t.role.toLowerCase().includes('open') ||
+            t.label.toLowerCase().includes('despliegue') ||
+            t.name.toLowerCase().includes('open')
+        ) ?? tracks[0];
+      if (!openTrack) return;
+      const blobUrl = await tauriApi.readLocalAudioBlobUrl(openTrack.audioPath, openTrack.format);
+      if (!studioGliderAudioRef.current) studioGliderAudioRef.current = new Audio();
+      const audio = studioGliderAudioRef.current;
+      audio.pause();
+      audio.src = blobUrl;
+      audio.loop = false;
+      audio.volume = 0.85;
+      audio.currentTime = 0;
+      notifyForegroundAudioStart('studio-glider-deploy');
+      await audio.play().catch(() => {});
+    } catch {
+      // ignore audio failures
+    }
+  };
 
   // Trigger Sidekick CompanionEmote or any extra Companion clip (next to Skin OR standalone!)
   const playStandaloneSidekickClip = (clipName: string) => {
@@ -1078,7 +1192,17 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             </div>
           </div>
 
-          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end min-w-0 max-w-[46%]">
+          <div className="pointer-events-auto flex items-center gap-1.5 flex-wrap justify-end min-w-0 max-w-[52%]">
+            {isGliderShowcaseActive && (
+              <button
+                onClick={() => void handleStudioDeployGlider()}
+                className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/35 to-sky-500/35 hover:from-cyan-500/55 hover:to-sky-500/55 border border-cyan-300/60 text-cyan-50 text-[11px] font-extrabold backdrop-blur-md flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 cursor-pointer whitespace-nowrap transition-all"
+                title="Reproducir animación de despliegue, efectos VFX y sonido original del ala delta"
+              >
+                <Wind className="w-3.5 h-3.5 shrink-0 text-cyan-200" />
+                <span>Desplegar ala delta</span>
+              </button>
+            )}
             {report && (
               <div
                 className={`px-2.5 py-1 rounded-xl border text-[11px] font-bold backdrop-blur-md flex items-center gap-1.5 whitespace-nowrap ${

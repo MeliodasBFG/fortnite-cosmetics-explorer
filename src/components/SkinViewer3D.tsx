@@ -16,6 +16,8 @@ import {
   Camera,
   Hammer,
   Volume2,
+  VolumeX,
+  Wind,
   Maximize2,
   Minimize2,
   Disc,
@@ -41,6 +43,7 @@ import {
   PickaxeSwingVfxController,
   type PickaxeGeometryInfo,
 } from '../three/pickaxeSwingVfx';
+import { GliderEffectsController } from '../three/gliderEffects';
 import {
   inspectSkeleton,
   prepareSkinHierarchyForAnimation,
@@ -150,6 +153,17 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const swingTimerRef = useRef<number>(0);
   const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
   const pickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
+  const gliderVfxRef = useRef<GliderEffectsController | null>(null);
+  const gliderDeployTimerRef = useRef<number>(0);
+  const gliderDeployDurRef = useRef<number>(0.95);
+  const gliderCloseTimerRef = useRef<number>(0);
+  const gliderHasSkeletalDeployRef = useRef<boolean>(false);
+  const gliderLoopAudioRef = useRef<HTMLAudioElement | null>(null);
+  const gliderLoopTimeoutRef = useRef<number | null>(null);
+  const [gliderDeployed, setGliderDeployed] = useState(false);
+  const [gliderDeploying, setGliderDeploying] = useState(false);
+  const [gliderLoopPlaying, setGliderLoopPlaying] = useState(false);
+  const [hasGliderClose, setHasGliderClose] = useState(false);
   const sfxAudioRef = useRef<HTMLAudioElement | null>(null);
   const sfxTracksRef = useRef<{ id: string; tracks: ExportedAudioTrack[] } | null>(null);
   const sfxIdxRef = useRef<number>(0);
@@ -324,6 +338,8 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     modelAnchorRef.current = anchor;
     const pickaxeVfx = new PickaxeSwingVfxController(scene);
     pickaxeVfxRef.current = pickaxeVfx;
+    const gliderVfx = new GliderEffectsController(scene);
+    gliderVfxRef.current = gliderVfx;
 
     const clock = new THREE.Clock();
     let elapsedTotal = 0;
@@ -413,14 +429,71 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
           }
           modelAnchorRef.current.rotation.set(pitch, yaw, roll);
           modelAnchorRef.current.position.y = 0;
-        } else if (skinTypeRef.current === 'glider' && idleRef.current) {
-          modelAnchorRef.current.rotation.x = 0.08;
-          modelAnchorRef.current.rotation.z = Math.sin(elapsedTotal * 1.1) * 0.045;
-          modelAnchorRef.current.position.y = Math.sin(elapsedTotal * 1.6) * 0.05;
-          if (autoRotateRef.current) {
-            modelAnchorRef.current.rotation.y += delta * 0.32;
+        } else if (skinTypeRef.current === 'glider') {
+          if (gliderDeployTimerRef.current > 0) {
+            gliderDeployTimerRef.current = Math.max(0, gliderDeployTimerRef.current - delta);
+            const dur = Math.max(0.2, gliderDeployDurRef.current);
+            const p = 1 - gliderDeployTimerRef.current / dur;
+            if (!gliderHasSkeletalDeployRef.current) {
+              // Smooth procedural unfold & wing pop for static gliders without a skeletal Deploy clip
+              const easeOutBack = (t: number) => {
+                const c1 = 1.45;
+                const c3 = c1 + 1;
+                return 1 + c3 * Math.pow(t - 1, 3) + c1 * Math.pow(t - 1, 2);
+              };
+              const sX = 0.2 + 0.8 * easeOutBack(Math.min(1, p * 1.15));
+              const sY = 0.35 + 0.65 * easeOutBack(Math.min(1, p * 1.1));
+              const sZ = 0.28 + 0.72 * easeOutBack(Math.min(1, p * 1.12));
+              modelAnchorRef.current.scale.set(
+                Math.max(0.12, sX),
+                Math.max(0.18, sY),
+                Math.max(0.15, sZ)
+              );
+            } else {
+              modelAnchorRef.current.scale.set(1, 1, 1);
+            }
+            // Aerodynamic lift & pitch settle during deploy
+            const settle = 1 - Math.pow(1 - p, 3);
+            modelAnchorRef.current.rotation.x = -0.34 * (1 - settle) + 0.08 * settle;
+            modelAnchorRef.current.rotation.z =
+              Math.sin(p * Math.PI * 2.2) * 0.11 * (1 - p) +
+              Math.sin(elapsedTotal * 1.1) * 0.045 * settle;
+            modelAnchorRef.current.position.y =
+              Math.sin(p * Math.PI) * 0.18 + Math.sin(elapsedTotal * 1.6) * 0.05 * settle;
+            if (gliderDeployTimerRef.current <= 0) {
+              modelAnchorRef.current.scale.set(1, 1, 1);
+            }
+          } else if (gliderCloseTimerRef.current > 0) {
+            gliderCloseTimerRef.current = Math.max(0, gliderCloseTimerRef.current - delta);
+            const p = 1 - gliderCloseTimerRef.current / 0.55;
+            if (!gliderHasSkeletalDeployRef.current) {
+              const s = p < 0.65 ? 1 - (p / 0.65) * 0.72 : 0.28 + ((p - 0.65) / 0.35) * 0.72;
+              modelAnchorRef.current.scale.set(s, Math.max(0.4, s), s);
+            }
+            modelAnchorRef.current.rotation.x = 0.08 + Math.sin(p * Math.PI) * 0.28;
+            modelAnchorRef.current.position.y = -Math.sin(p * Math.PI) * 0.12;
+            if (gliderCloseTimerRef.current <= 0) {
+              modelAnchorRef.current.scale.set(1, 1, 1);
+            }
+          } else if (idleRef.current) {
+            modelAnchorRef.current.scale.set(1, 1, 1);
+            modelAnchorRef.current.rotation.x = 0.08;
+            modelAnchorRef.current.rotation.z = Math.sin(elapsedTotal * 1.1) * 0.045;
+            modelAnchorRef.current.position.y = Math.sin(elapsedTotal * 1.6) * 0.05;
+            if (autoRotateRef.current) {
+              modelAnchorRef.current.rotation.y += delta * 0.32;
+            }
+          } else {
+            modelAnchorRef.current.scale.set(1, 1, 1);
+            modelAnchorRef.current.rotation.x = 0;
+            modelAnchorRef.current.rotation.z = 0;
+            modelAnchorRef.current.position.y = 0;
+            if (autoRotateRef.current) {
+              modelAnchorRef.current.rotation.y += delta * 0.35;
+            }
           }
         } else {
+          modelAnchorRef.current.scale.set(1, 1, 1);
           modelAnchorRef.current.rotation.x = 0;
           modelAnchorRef.current.rotation.z = 0;
           modelAnchorRef.current.position.y = 0;
@@ -430,6 +503,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         }
       }
       pickaxeVfxRef.current?.update(delta);
+      gliderVfxRef.current?.update(delta);
       controls.update();
       renderer.render(scene, camera);
     };
@@ -450,6 +524,16 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       resizeObs.disconnect();
       pickaxeVfxRef.current?.dispose();
       pickaxeVfxRef.current = null;
+      gliderVfxRef.current?.dispose();
+      gliderVfxRef.current = null;
+      if (gliderLoopTimeoutRef.current) {
+        window.clearTimeout(gliderLoopTimeoutRef.current);
+        gliderLoopTimeoutRef.current = null;
+      }
+      if (gliderLoopAudioRef.current) {
+        gliderLoopAudioRef.current.pause();
+        gliderLoopAudioRef.current.src = '';
+      }
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       if (sfxAudioRef.current) {
@@ -668,6 +752,20 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         skin?.typeValue === 'pickaxe'
           ? analyzePickaxeGeometry(anchor, skin?.name)
           : null;
+      if (skin?.typeValue === 'glider') {
+        gliderVfxRef.current?.attachToGlider(
+          activeObject,
+          loadedAsset.gliderEffects ?? null,
+          skin.name
+        );
+        gliderVfxRef.current?.setGlidingActive(true);
+      } else {
+        gliderVfxRef.current?.attachToGlider(null, null);
+      }
+      gliderHasSkeletalDeployRef.current = false;
+      setHasGliderClose(false);
+      setGliderDeployed(false);
+      setGliderDeploying(false);
       const info = inspectSkeleton(activeObject);
       setSkeletonInfo(info);
 
@@ -700,6 +798,10 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         companionEmoteActionRef.current = emoteAct;
         setHasCompanionEmote(Boolean(emoteAct));
 
+        // Detect genuine skeletal GliderDeploy / GliderClose animations
+        gliderHasSkeletalDeployRef.current = Boolean(actionsMap['GliderDeploy']);
+        setHasGliderClose(Boolean(actionsMap['GliderClose']));
+
         // Ordered list of genuine animations available on this Sidekick/Companion
         const preferredOrder = ['LobbyIdle', 'CompanionEmote', 'Interact', 'ReactHappy', 'ActionExtra'];
         const orderedNames = preferredOrder.filter((name) => Boolean(actionsMap[name]));
@@ -725,6 +827,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
               activeCompanionClipRef.current = idleClip.name;
               setActiveCompanionClip(idleClip.name);
               setCompanionEmotePlaying(false);
+              setGliderDeploying(false);
               companionEffectsCtrlRef.current?.setEnabled(false);
               companionEyeCtrlRef.current?.reset();
               if (actionRef.current && idleRef.current) {
@@ -908,6 +1011,144 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     handlePlayCosmeticSfx(['companion_voice', 'pet_sfx', 'voice', 'voz'], false, true);
   };
 
+  const stopGliderLoopAudio = () => {
+    if (gliderLoopTimeoutRef.current) {
+      window.clearTimeout(gliderLoopTimeoutRef.current);
+      gliderLoopTimeoutRef.current = null;
+    }
+    if (gliderLoopAudioRef.current) {
+      gliderLoopAudioRef.current.pause();
+      gliderLoopAudioRef.current.currentTime = 0;
+    }
+    setGliderLoopPlaying(false);
+  };
+
+  const startGliderLoopAudio = async () => {
+    if (!skin || !isTauriRuntime()) return;
+    try {
+      let tracks: ExportedAudioTrack[];
+      if (sfxTracksRef.current?.id === skin.id) {
+        tracks = sfxTracksRef.current.tracks;
+      } else {
+        const res = await tauriApi.resolveCosmeticAudio(skin.id);
+        tracks = res.tracks || [];
+        sfxTracksRef.current = { id: skin.id, tracks };
+      }
+      const loopTrack = tracks.find(
+        (t) =>
+          t.role.toLowerCase().includes('loop') ||
+          t.label.toLowerCase().includes('planeo') ||
+          t.name.toLowerCase().includes('loop') ||
+          t.name.toLowerCase().includes('_lp')
+      );
+      if (!loopTrack) return;
+      const blobUrl = await tauriApi.readLocalAudioBlobUrl(loopTrack.audioPath, loopTrack.format);
+      if (!gliderLoopAudioRef.current) gliderLoopAudioRef.current = new Audio();
+      const audio = gliderLoopAudioRef.current;
+      audio.pause();
+      audio.src = blobUrl;
+      audio.loop = true;
+      audio.volume = 0.55;
+      audio.currentTime = 0;
+      notifyForegroundAudioStart('skin-viewer-glider-loop');
+      await audio.play().catch(() => {});
+      setGliderLoopPlaying(true);
+    } catch {
+      // ignore audio load failures
+    }
+  };
+
+  const handleToggleGliderLoopAudio = () => {
+    if (gliderLoopPlaying) {
+      stopGliderLoopAudio();
+    } else {
+      gliderVfxRef.current?.setGlidingActive(true);
+      void startGliderLoopAudio();
+    }
+  };
+
+  const handleDeployGlider = async () => {
+    if (!skin || skin.typeValue !== 'glider') return;
+    if (!idleBreathing) setIdleBreathing(true);
+    stopGliderLoopAudio();
+
+    const actionsMap = companionActionsRef.current;
+    const deployAct = actionsMap['GliderDeploy'] ?? null;
+    let deployDur = 1.05;
+
+    if (deployAct && mixerRef.current) {
+      gliderHasSkeletalDeployRef.current = true;
+      deployDur = Math.max(0.85, Math.min(4.5, deployAct.getClip().duration || 1.6));
+      for (const act of Object.values(actionsMap)) {
+        if (act !== deployAct && act.isRunning()) {
+          act.fadeOut(0.12);
+        }
+      }
+      deployAct.enabled = true;
+      deployAct.paused = false;
+      deployAct.setLoop(THREE.LoopOnce, 1);
+      deployAct.clampWhenFinished = false;
+      deployAct.reset().setEffectiveWeight(1).fadeIn(0.08).play();
+      mixerRef.current.update(0);
+      activeCompanionClipRef.current = 'GliderDeploy';
+      setActiveCompanionClip('GliderDeploy');
+    } else {
+      gliderHasSkeletalDeployRef.current = false;
+      deployDur = 0.95;
+    }
+
+    gliderCloseTimerRef.current = 0;
+    gliderDeployDurRef.current = deployDur;
+    gliderDeployTimerRef.current = deployDur;
+    setGliderDeployed(true);
+    setGliderDeploying(true);
+    gliderVfxRef.current?.triggerDeploy(deployDur);
+
+    if (!deployAct) {
+      window.setTimeout(() => setGliderDeploying(false), Math.round(deployDur * 1000));
+    }
+
+    const openTrack = await handlePlayCosmeticSfx(['open', 'deploy'], false, false);
+    const delayMs = openTrack
+      ? Math.max(700, Math.min(2600, Math.round((openTrack.duration || 1.8) * 650)))
+      : 1100;
+    gliderLoopTimeoutRef.current = window.setTimeout(() => {
+      gliderLoopTimeoutRef.current = null;
+      void startGliderLoopAudio();
+    }, delayMs);
+  };
+
+  const handleCloseGlider = async () => {
+    if (!skin || skin.typeValue !== 'glider') return;
+    stopGliderLoopAudio();
+    gliderDeployTimerRef.current = 0;
+    gliderVfxRef.current?.triggerClose();
+    setGliderDeployed(false);
+    setGliderDeploying(false);
+
+    const actionsMap = companionActionsRef.current;
+    const closeAct = actionsMap['GliderClose'] ?? null;
+    if (closeAct && mixerRef.current) {
+      for (const act of Object.values(actionsMap)) {
+        if (act !== closeAct && act.isRunning()) {
+          act.fadeOut(0.12);
+        }
+      }
+      closeAct.enabled = true;
+      closeAct.paused = false;
+      closeAct.setLoop(THREE.LoopOnce, 1);
+      closeAct.clampWhenFinished = false;
+      closeAct.reset().setEffectiveWeight(1).fadeIn(0.08).play();
+      mixerRef.current.update(0);
+      activeCompanionClipRef.current = 'GliderClose';
+      setActiveCompanionClip('GliderClose');
+    } else {
+      gliderCloseTimerRef.current = 0.55;
+    }
+
+    await handlePlayCosmeticSfx(['close', 'retract'], false, false);
+  };
+
   useEffect(() => {
     if (companionEmoteTrigger > 0) {
       handlePlayCompanionEmote();
@@ -916,8 +1157,14 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
 
   useEffect(() => {
     setActiveVoiceLabel(null);
+    stopGliderLoopAudio();
+    gliderDeployTimerRef.current = 0;
+    gliderCloseTimerRef.current = 0;
+    setGliderDeployed(false);
+    setGliderDeploying(false);
     return () => {
       if (voiceLabelTimeoutRef.current) window.clearTimeout(voiceLabelTimeoutRef.current);
+      stopGliderLoopAudio();
     };
   }, [skin?.id]);
 
@@ -1505,14 +1752,44 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
                 </button>
               )}
             {skin?.typeValue === 'glider' && loadedAsset && (
-              <button
-                onClick={() => handlePlayCosmeticSfx(['open', 'loop'], false)}
-                className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/50 text-cyan-200 text-xs font-bold flex items-center gap-1.5 cursor-pointer"
-                title="Reproducir sonido original de despliegue del ala delta"
-              >
-                <Volume2 className="w-3.5 h-3.5" />
-                <span>Desplegar</span>
-              </button>
+              <div className="flex items-center gap-1.5">
+                <button
+                  onClick={() => void handleDeployGlider()}
+                  className={`px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/35 to-sky-500/35 hover:from-cyan-500/55 hover:to-sky-500/55 border border-cyan-300/60 text-cyan-50 text-xs font-extrabold flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 cursor-pointer transition-all ${
+                    gliderDeploying ? 'ring-2 ring-cyan-300/80 scale-[1.02]' : ''
+                  }`}
+                  title="Reproducir animación de despliegue, efectos VFX y sonido original del ala delta"
+                >
+                  <Wind className={`w-3.5 h-3.5 text-cyan-200 ${gliderDeploying ? 'animate-spin' : ''}`} />
+                  <span>{gliderDeploying ? 'Desplegando…' : 'Desplegar ala delta'}</span>
+                </button>
+                {(gliderDeployed || hasGliderClose) && (
+                  <button
+                    onClick={() => void handleCloseGlider()}
+                    className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors"
+                    title="Replegar ala delta y reproducir sonido de cierre"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-slate-300" />
+                    <span>Replegar</span>
+                  </button>
+                )}
+                <button
+                  onClick={handleToggleGliderLoopAudio}
+                  className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1 cursor-pointer transition-colors ${
+                    gliderLoopPlaying
+                      ? 'bg-emerald-500/25 border-emerald-400/50 text-emerald-200'
+                      : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-300'
+                  }`}
+                  title={gliderLoopPlaying ? 'Silenciar sonido continuo de planeo' : 'Activar sonido continuo de planeo'}
+                >
+                  {gliderLoopPlaying ? (
+                    <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                  ) : (
+                    <VolumeX className="w-3.5 h-3.5 text-slate-400" />
+                  )}
+                  <span className="hidden sm:inline">Planeo</span>
+                </button>
+              </div>
             )}
             {!hideAudioBar && <CosmeticAudioBar cosmetic={skin} compact />}
             <button

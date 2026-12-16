@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { Loaded3DAsset } from './modelLoader';
 import { analyzePickaxeGeometry, type PickaxeGeometryInfo } from './pickaxeSwingVfx';
+import { GliderEffectsController } from './gliderEffects';
 import {
   CompanionDynamicEyeController,
   EmoteEffectsController,
@@ -13,6 +14,7 @@ export interface LockerAttachmentsInput {
   pickaxeName?: string;
   shoe?: Loaded3DAsset | null;
   glider?: Loaded3DAsset | null;
+  gliderName?: string;
   sidekick?: Loaded3DAsset | null;
   showPickaxe?: boolean;
   showGlider?: boolean;
@@ -32,6 +34,7 @@ export interface MountedLockerHandle {
   sidekickClipNames: string[];
   triggerSidekickEmote: () => boolean;
   playSidekickClip: (clipName: string) => boolean;
+  triggerGliderDeploy: () => boolean;
   update: (elapsedSec: number) => void;
   cleanup: () => void;
 }
@@ -338,8 +341,38 @@ export function mountLockerItemsOnSkin(
   }
 
   // 4. Glider -> hovering showcase canopy cleanly framed right above the character
+  //    with genuine GliderDeploy + LobbyIdle skeletal animation + GliderEffectsController VFX!
   let gliderPivot: THREE.Group | null = null;
   let gliderBaseY = 1.92;
+  let gliderMixer: THREE.AnimationMixer | null = null;
+  let gliderIdleAction: THREE.AnimationAction | null = null;
+  let gliderDeployAction: THREE.AnimationAction | null = null;
+  let gliderVfx: GliderEffectsController | null = null;
+  let gliderDeployTimer = 0;
+  let gliderDeployDur = 0.95;
+  let lastGliderElapsed = 0;
+
+  const triggerGliderDeploy = (): boolean => {
+    if (!gliderPivot) return false;
+    let dur = 0.95;
+    if (gliderDeployAction && gliderMixer) {
+      dur = Math.max(0.85, Math.min(4.5, gliderDeployAction.getClip().duration || 1.6));
+      if (gliderIdleAction && gliderIdleAction.isRunning()) {
+        gliderIdleAction.fadeOut(0.12);
+      }
+      gliderDeployAction.enabled = true;
+      gliderDeployAction.paused = false;
+      gliderDeployAction.setLoop(THREE.LoopOnce, 1);
+      gliderDeployAction.clampWhenFinished = false;
+      gliderDeployAction.reset().setEffectiveWeight(1).fadeIn(0.08).play();
+      gliderMixer.update(0);
+    }
+    gliderDeployDur = dur;
+    gliderDeployTimer = dur;
+    gliderVfx?.triggerDeploy(dur);
+    return true;
+  };
+
   if (attachments.glider && attachments.showGlider !== false) {
     const cloned = cloneSkinned(attachments.glider.scene);
     enableShadowsAndNoCull(cloned);
@@ -368,8 +401,42 @@ export function mountLockerItemsOnSkin(
     sceneRoot.add(gliderPivot);
     mountedSlots.glider = true;
 
+    if (attachments.glider.animations.length > 0) {
+      gliderMixer = new THREE.AnimationMixer(cloned);
+      const idleClip =
+        attachments.glider.animations.find((c) => c.name === 'LobbyIdle') ??
+        attachments.glider.animations[0];
+      const deployClip = attachments.glider.animations.find((c) => c.name === 'GliderDeploy') ?? null;
+
+      gliderIdleAction = gliderMixer.clipAction(idleClip);
+      gliderIdleAction.setLoop(THREE.LoopRepeat, Infinity);
+      gliderIdleAction.play();
+
+      if (deployClip) {
+        gliderDeployAction = gliderMixer.clipAction(deployClip);
+        gliderDeployAction.setLoop(THREE.LoopOnce, 1);
+        gliderDeployAction.clampWhenFinished = false;
+        gliderMixer.addEventListener('finished', (ev: { action: THREE.AnimationAction }) => {
+          if (ev.action === gliderDeployAction && gliderIdleAction) {
+            gliderIdleAction.enabled = true;
+            gliderIdleAction.paused = false;
+            gliderIdleAction.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+          }
+        });
+      }
+      gliderMixer.update(0);
+    }
+
+    gliderVfx = new GliderEffectsController(sceneRoot);
+    gliderVfx.attachToGlider(cloned, attachments.glider.gliderEffects ?? null, attachments.gliderName);
+    triggerGliderDeploy();
+
     const pivotRef = gliderPivot;
+    const gMixerRef = gliderMixer;
+    const gVfxRef = gliderVfx;
     addedCleanups.push(() => {
+      gMixerRef?.stopAllAction();
+      gVfxRef?.dispose();
       sceneRoot.remove(pivotRef);
     });
   }
@@ -501,10 +568,36 @@ export function mountLockerItemsOnSkin(
     sidekickClipNames: Array.from(sidekickActionsByName.keys()),
     triggerSidekickEmote: () => playSidekickClip('CompanionEmote'),
     playSidekickClip,
+    triggerGliderDeploy,
     update: (elapsedSec: number) => {
       if (gliderPivot) {
-        gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;
-        gliderPivot.rotation.z = Math.sin(elapsedSec * 1.1) * 0.045;
+        const dtG = Math.max(0, Math.min(0.05, elapsedSec - lastGliderElapsed));
+        lastGliderElapsed = elapsedSec;
+        if (gliderMixer && dtG > 0) gliderMixer.update(dtG);
+        if (gliderDeployTimer > 0) {
+          gliderDeployTimer = Math.max(0, gliderDeployTimer - dtG);
+          const p = 1 - gliderDeployTimer / Math.max(0.2, gliderDeployDur);
+          if (!gliderDeployAction) {
+            const c1 = 1.45;
+            const c3 = c1 + 1;
+            const e = 1 + c3 * Math.pow(Math.min(1, p * 1.15) - 1, 3) + c1 * Math.pow(Math.min(1, p * 1.15) - 1, 2);
+            const s = Math.max(0.2, 0.22 + 0.78 * e);
+            gliderPivot.scale.set(s, Math.max(0.32, s), s);
+          } else {
+            gliderPivot.scale.set(1, 1, 1);
+          }
+          const settle = 1 - Math.pow(1 - p, 3);
+          gliderPivot.rotation.x = -0.28 * (1 - settle) + 0.09 * settle;
+          gliderPivot.position.y = gliderBaseY + Math.sin(p * Math.PI) * 0.15 + Math.sin(elapsedSec * 1.6) * 0.055 * settle;
+          gliderPivot.rotation.z = Math.sin(elapsedSec * 1.1) * 0.045;
+          if (gliderDeployTimer <= 0) gliderPivot.scale.set(1, 1, 1);
+        } else {
+          gliderPivot.scale.set(1, 1, 1);
+          gliderPivot.rotation.x = 0.09;
+          gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;
+          gliderPivot.rotation.z = Math.sin(elapsedSec * 1.1) * 0.045;
+        }
+        gliderVfx?.update(dtG);
       }
       if (sidekickMixer) {
         const dt = Math.max(0, Math.min(0.05, elapsedSec - lastSidekickElapsed));

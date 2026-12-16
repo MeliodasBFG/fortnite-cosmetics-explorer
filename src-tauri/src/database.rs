@@ -2871,9 +2871,10 @@ impl Database {
             );
         }
 
-        // One-time Sidekick/Companion cache refresh (v7: UPoseAsset facial animations in idle/emote/extras,
-        // animated hat-in-paws choreography, companion VFX/props metadata, & dynamic dilating puppy eyes)
-        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v7";
+        // One-time Sidekick/Companion & PetCarrier cache refresh (v8: full 109-pet eye/face shader baking —
+        // EyeAnimation.PupilMap, PupilMap, Flipbook.* paired faces, visor glow for Kyo/RoboKitty, emissive eyes,
+        // Slurp Puppy eyes, and stacked vertex-color expression pose culling)
+        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v8";
         let current_sidekick_epoch: Option<String> = conn
             .query_row(
                 "SELECT value FROM pipeline_state WHERE key = 'sidekick_export_epoch'",
@@ -2884,7 +2885,7 @@ impl Database {
         if current_sidekick_epoch.as_deref() != Some(TARGET_SIDEKICK_EXPORT_EPOCH) {
             let mut stale_sidekick_paths: Vec<String> = Vec::new();
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT gltf_path FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%'",
+                "SELECT gltf_path FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%' OR LOWER(asset_path) LIKE '%petcarrier_%' OR LOWER(gltf_path) LIKE '%petcarrier_%'",
             ) {
                 if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                     for p in rows.flatten() {
@@ -2893,7 +2894,7 @@ impl Database {
                 }
             }
             if let Ok(mut stmt) = conn.prepare(
-                "SELECT file_path FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%')",
+                "SELECT file_path FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%' OR LOWER(cosmetic_id) LIKE 'petcarrier_%' OR LOWER(file_path) LIKE '%petcarrier_%')",
             ) {
                 if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
                     for p in rows.flatten() {
@@ -2908,11 +2909,11 @@ impl Database {
                 }
             }
             let _ = conn.execute(
-                "DELETE FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%'",
+                "DELETE FROM model_cache WHERE LOWER(asset_path) LIKE '%companion_%' OR LOWER(gltf_path) LIKE '%companion_%' OR LOWER(asset_path) LIKE '%petcarrier_%' OR LOWER(gltf_path) LIKE '%petcarrier_%'",
                 [],
             );
             let _ = conn.execute(
-                "DELETE FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%')",
+                "DELETE FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'companion_%' OR LOWER(file_path) LIKE '%companion_%' OR LOWER(cosmetic_id) LIKE 'petcarrier_%' OR LOWER(file_path) LIKE '%petcarrier_%')",
                 [],
             );
             let _ = conn.execute(
@@ -2920,6 +2921,58 @@ impl Database {
                  VALUES ('sidekick_export_epoch', ?1, datetime('now'))
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 [TARGET_SIDEKICK_EXPORT_EPOCH],
+            );
+        }
+
+        // One-time Glider cache refresh (v1: embed genuine GliderDeploy/LobbyIdle/GliderClose skeletal
+        // animations + TrailEffectDefinitions VFX metadata into exported glider .glb files)
+        const TARGET_GLIDER_EXPORT_EPOCH: &str = "v1";
+        let current_glider_epoch: Option<String> = conn
+            .query_row(
+                "SELECT value FROM pipeline_state WHERE key = 'glider_export_epoch'",
+                [],
+                |r| r.get(0),
+            )
+            .ok();
+        if current_glider_epoch.as_deref() != Some(TARGET_GLIDER_EXPORT_EPOCH) {
+            let mut stale_glider_paths: Vec<String> = Vec::new();
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT gltf_path FROM model_cache WHERE LOWER(asset_path) LIKE '%glider_%' OR LOWER(asset_path) LIKE '%umbrella_%' OR LOWER(gltf_path) LIKE '%glider_%' OR LOWER(gltf_path) LIKE '%umbrella_%'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_glider_paths.push(p);
+                    }
+                }
+            }
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT file_path FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'glider_%' OR LOWER(cosmetic_id) LIKE 'umbrella_%' OR LOWER(cosmetic_id) LIKE 'defaultglider%')",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for p in rows.flatten() {
+                        stale_glider_paths.push(p);
+                    }
+                }
+            }
+            for p in stale_glider_paths {
+                let path = std::path::Path::new(&p);
+                if path.exists() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            let _ = conn.execute(
+                "DELETE FROM model_cache WHERE LOWER(asset_path) LIKE '%glider_%' OR LOWER(asset_path) LIKE '%umbrella_%' OR LOWER(gltf_path) LIKE '%glider_%' OR LOWER(gltf_path) LIKE '%umbrella_%'",
+                [],
+            );
+            let _ = conn.execute(
+                "DELETE FROM local_assets WHERE resource_source = 'game_extracted' AND (LOWER(cosmetic_id) LIKE 'glider_%' OR LOWER(cosmetic_id) LIKE 'umbrella_%' OR LOWER(cosmetic_id) LIKE 'defaultglider%')",
+                [],
+            );
+            let _ = conn.execute(
+                "INSERT INTO pipeline_state (key, value, updated_at)
+                 VALUES ('glider_export_epoch', ?1, datetime('now'))
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                [TARGET_GLIDER_EXPORT_EPOCH],
             );
         }
 
