@@ -3,7 +3,34 @@ import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { tauriApi } from '../services/tauriApi';
 import { inspectSkeleton, type SkeletonInspection } from './retargeting';
-import { extractEmoteMetadata, type EmoteMetadata } from './emoteEffectsEngine';
+import {
+  extractCompanionEmoteMetadata,
+  extractCompanionEyeAnim,
+  extractEmoteMetadata,
+  type CompanionEyeAnimMeta,
+  type EmoteMetadata,
+} from './emoteEffectsEngine';
+
+export interface SkinFacePoseBoneDelta {
+  b: string;
+  q?: [number, number, number, number] | null;
+  p?: [number, number, number] | null;
+}
+
+export type SkinFacePosesMap = Record<string, SkinFacePoseBoneDelta[]>;
+
+function extractSkinFacePoses(root: THREE.Object3D | null | undefined): SkinFacePosesMap | null {
+  if (!root) return null;
+  if (root.userData?.skinFacePoses && typeof root.userData.skinFacePoses === 'object') {
+    return root.userData.skinFacePoses as SkinFacePosesMap;
+  }
+  for (const child of root.children) {
+    if (child.userData?.skinFacePoses && typeof child.userData.skinFacePoses === 'object') {
+      return child.userData.skinFacePoses as SkinFacePosesMap;
+    }
+  }
+  return null;
+}
 
 export interface DetectedTextureInfo {
   channel: string;
@@ -27,6 +54,9 @@ export interface Loaded3DAsset {
   textureLabels: string[];
   triangleCount: number;
   emoteMetadata?: EmoteMetadata | null;
+  companionEmoteMetadata?: EmoteMetadata | null;
+  companionEyeAnim?: CompanionEyeAnimMeta | null;
+  skinFacePoses?: SkinFacePosesMap | null;
 }
 
 function base64ToArrayBuffer(base64: string): ArrayBuffer {
@@ -469,12 +499,24 @@ export async function parse3DBuffer(
     const loader = new GLTFLoader();
     const gltf = await loader.parseAsync(preparedBuffer, '');
     const emoteMetadata = extractEmoteMetadata(gltf.scene);
+    const companionEmoteMetadata = extractCompanionEmoteMetadata(gltf.scene);
+    const companionEyeAnim = extractCompanionEyeAnim(gltf.scene);
+    const skinFacePoses = extractSkinFacePoses(gltf.scene);
     const { group, meshCount, triangleCount } = normalizeLoadedScene(
       gltf.scene,
       Boolean(emoteMetadata) || Boolean(options?.preserveRealScale)
     );
     if (emoteMetadata) {
       group.userData.emoteMetadata = emoteMetadata;
+    }
+    if (companionEmoteMetadata) {
+      group.userData.companionEmoteMetadata = companionEmoteMetadata;
+    }
+    if (companionEyeAnim) {
+      group.userData.companionEyeAnim = companionEyeAnim;
+    }
+    if (skinFacePoses) {
+      group.userData.skinFacePoses = skinFacePoses;
     }
     const skeletonInfo = inspectSkeleton(group);
     const matInfo = inspectMaterialsAndTextures(group);
@@ -493,6 +535,9 @@ export async function parse3DBuffer(
       textureLabels: matInfo.textureLabels,
       triangleCount,
       emoteMetadata,
+      companionEmoteMetadata,
+      companionEyeAnim,
+      skinFacePoses,
     };
   }
 

@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import type { EmoteMetadata } from './emoteEffectsEngine';
+import type { SkinFacePosesMap, SkinFacePoseBoneDelta } from './modelLoader';
 
 /**
  * Huesos humanoides canónicos reconocidos por el motor de compatibilidad y retargeting.
@@ -459,15 +461,113 @@ const UE_FACIAL_BONE_ALIASES: Record<string, string[]> = {
   r_eye_lid_lower_mid: ['r_lid_lower_mid', 'facial_r_eyelidlowera'],
   l_lip_corner: ['facial_l_lipcorner'],
   r_lip_corner: ['facial_r_lipcorner'],
+  l_lip_upper_outer: ['facial_l_lipupperouter'],
+  r_lip_upper_outer: ['facial_r_lipupperouter'],
+  l_lip_lower_outer: ['facial_l_liplowerouter'],
+  r_lip_lower_outer: ['facial_r_liplowerouter'],
   c_lip_upper_mid: ['facial_c_mouthupper'],
   c_lip_lower_mid: ['facial_c_mouthlower', 'facial_c_lowerliprotation'],
-  l_brow_mid: ['facial_l_foreheadin', 'facial_l_browmid'],
-  r_brow_mid: ['facial_r_foreheadin', 'facial_r_browmid'],
+  l_brow_mid: ['facial_l_foreheadmid', 'facial_l_foreheadin', 'facial_l_browmid'],
+  r_brow_mid: ['facial_r_foreheadmid', 'facial_r_foreheadin', 'facial_r_browmid'],
   l_brow_outer: ['facial_l_foreheadout', 'facial_l_browouter'],
   r_brow_outer: ['facial_r_foreheadout', 'facial_r_browouter'],
+  c_brow_mid: ['facial_c_forehead'],
   l_cheek_inner: ['facial_l_cheekinner'],
   r_cheek_inner: ['facial_r_cheekinner'],
 };
+
+const FACE_CURVE_ALIASES: Record<string, string[]> = {
+  look_left_pose: ['l_eye_look_left_pose', 'r_eye_look_left_pose'],
+  look_right_pose: ['l_eye_look_right_pose', 'r_eye_look_right_pose'],
+  look_up_pose: ['l_eye_look_up_pose', 'r_eye_look_up_pose'],
+  look_down_pose: ['l_eye_look_down_pose', 'r_eye_look_down_pose'],
+  l_brow_down_pose: ['l_brow_in_dn_pose', 'l_brow_ot_dn_pose'],
+  r_brow_down_pose: ['r_brow_in_dn_pose', 'r_brow_ot_dn_pose'],
+  l_brow_up_pose: ['l_brow_in_up_pose', 'l_brow_ot_up_pose'],
+  r_brow_up_pose: ['r_brow_in_up_pose', 'r_brow_ot_up_pose'],
+  l_squint_inner_pose: ['l_lower_lid_up_pose'],
+  r_squint_inner_pose: ['r_lower_lid_up_pose'],
+  ctrl_expressions_eyeblinkl: ['l_blink_pose'],
+  ctrl_expressions_eyeblinkr: ['r_blink_pose'],
+  ctrl_expressions_eyewidenl: ['l_wide_pose'],
+  ctrl_expressions_eyewidenr: ['r_wide_pose'],
+  ctrl_expressions_eyelookleftl: ['look_left_pose', 'l_eye_look_left_pose'],
+  ctrl_expressions_eyelookleftr: ['look_left_pose', 'r_eye_look_left_pose'],
+  ctrl_expressions_eyelookrightl: ['look_right_pose', 'l_eye_look_right_pose'],
+  ctrl_expressions_eyelookrightr: ['look_right_pose', 'r_eye_look_right_pose'],
+  ctrl_expressions_eyelookupl: ['look_up_pose', 'l_eye_look_up_pose'],
+  ctrl_expressions_eyelookupr: ['look_up_pose', 'r_eye_look_up_pose'],
+  ctrl_expressions_eyelookdownl: ['look_down_pose', 'l_eye_look_down_pose'],
+  ctrl_expressions_eyelookdownr: ['look_down_pose', 'r_eye_look_down_pose'],
+  ctrl_expressions_browdownl: ['l_brow_down_pose', 'l_brow_in_dn_pose'],
+  ctrl_expressions_browdownr: ['r_brow_down_pose', 'r_brow_in_dn_pose'],
+  ctrl_expressions_browraiseinl: ['l_brow_up_pose', 'l_brow_in_up_pose'],
+  ctrl_expressions_browraiseinr: ['r_brow_up_pose', 'r_brow_in_up_pose'],
+  ctrl_expressions_browraiseouterl: ['l_brow_outer_up_pose', 'l_brow_up_pose'],
+  ctrl_expressions_browraiseouterr: ['r_brow_outer_up_pose', 'r_brow_up_pose'],
+  ctrl_expressions_mouthcornerpulll: ['l_smile_pose'],
+  ctrl_expressions_mouthcornerpullr: ['r_smile_pose'],
+  ctrl_expressions_mouthcornerdepressl: ['l_frown_pose'],
+  ctrl_expressions_mouthcornerdepressr: ['r_frown_pose'],
+  ctrl_expressions_jawopen: ['jaw_open_pose'],
+  ctrl_expressions_eyecheekraisel: ['l_squint_inner_pose'],
+  ctrl_expressions_eyecheekraiser: ['r_squint_inner_pose'],
+  ctrl_expressions_mouthlipsnarrowl: ['l_mouth_narrow_pose'],
+  ctrl_expressions_mouthlipsnarrowr: ['r_mouth_narrow_pose'],
+};
+
+function scalePoseDeltaQuat(
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  weight: number,
+  out: THREE.Quaternion
+): void {
+  let w = Math.max(-1.25, Math.min(1.25, weight));
+  if (Math.abs(w) < 1e-4) {
+    out.identity();
+    return;
+  }
+  let x = qx;
+  let y = qy;
+  let z = qz;
+  let rw = qw;
+  const len = Math.hypot(x, y, z, rw);
+  if (len < 1e-6) {
+    out.identity();
+    return;
+  }
+  x /= len;
+  y /= len;
+  z /= len;
+  rw /= len;
+  if (rw < 0) {
+    x = -x;
+    y = -y;
+    z = -z;
+    rw = -rw;
+  }
+  if (w < 0) {
+    x = -x;
+    y = -y;
+    z = -z;
+    w = -w;
+  }
+  const halfAngle = Math.acos(Math.max(-1, Math.min(1, rw)));
+  if (halfAngle < 1e-5) {
+    out.identity();
+    return;
+  }
+  const sinHalf = Math.sin(halfAngle);
+  if (sinHalf < 1e-5) {
+    out.identity();
+    return;
+  }
+  const scaledHalf = Math.min(halfAngle * w, Math.PI * 0.42);
+  const s = Math.sin(scaledHalf) / sinHalf;
+  out.set(x * s, y * s, z * s, Math.cos(scaledHalf)).normalize();
+}
 
 function clampQuatAngle(q: THREE.Quaternion, maxRadians: number): THREE.Quaternion {
   const out = q.clone().normalize();
@@ -758,11 +858,17 @@ export function analyzeRetargetCompatibility(
  * - Preserva rotaciones relativas sobre la pose de reposo cuando los perfiles difieren.
  * - Escala el desplazamiento vertical de cadera proporcionalmente a la altura del rig destino.
  */
+export interface RetargetOptions {
+  skinFacePoses?: SkinFacePosesMap | null;
+  emoteMetadata?: EmoteMetadata | null;
+}
+
 export function retargetAnimationClip(
   targetRoot: THREE.Object3D,
   sourceClip: THREE.AnimationClip,
   sourceHipHeight = 0.931,
-  sourceRoot?: THREE.Object3D | null
+  sourceRoot?: THREE.Object3D | null,
+  options?: RetargetOptions
 ): RetargetResult {
   prepareSkinHierarchyForAnimation(targetRoot);
 
@@ -807,6 +913,169 @@ export function retargetAnimationClip(
 
   const newTracks: THREE.KeyframeTrack[] = [];
   const emittedTrackNames = new Set<string>();
+
+  // 0. Per-skin UPoseAsset facial synthesis: when the Skin provides its own baked `skinFacePoses`
+  //    AND the Emote provides its original `emoteMetadata.faceCurves`, evaluate THAT skin's EXACT
+  //    head anatomy directly (handling stylized anime eyelids, MetaHuman FACIAL_* rigs, and classic
+  //    heads with 100% fidelity and zero cross-skeleton distortion)!
+  if (
+    sameProfile &&
+    report.targetProfile === 'Unreal / UE Mannequin' &&
+    options?.skinFacePoses &&
+    options?.emoteMetadata?.faceCurves
+  ) {
+    const skinPoses = options.skinFacePoses;
+    const faceCurves = options.emoteMetadata.faceCurves;
+    const curveFps = Math.max(5, Math.min(60, options.emoteMetadata.faceCurveFps || 15));
+
+    // Match active emote curves to this skin's PoseAsset bone deltas
+    const activeEntries: Array<{ values: number[]; deltas: SkinFacePoseBoneDelta[] }> = [];
+    let frameCount = 0;
+
+    for (const [rawCurveName, curveVals] of Object.entries(faceCurves)) {
+      if (!Array.isArray(curveVals) || curveVals.length === 0) continue;
+      const lowerCurve = rawCurveName.trim().toLowerCase();
+      let matchedList: SkinFacePoseBoneDelta[][] = [];
+      if (skinPoses[lowerCurve]?.length) {
+        matchedList = [skinPoses[lowerCurve]];
+      } else {
+        const aliases = FACE_CURVE_ALIASES[lowerCurve];
+        if (aliases) {
+          for (const al of aliases) {
+            if (skinPoses[al]?.length) {
+              matchedList.push(skinPoses[al]);
+            }
+          }
+        }
+      }
+      if (matchedList.length === 0) continue;
+      if (curveVals.length > frameCount) frameCount = curveVals.length;
+      for (const deltas of matchedList) {
+        activeEntries.push({ values: curveVals, deltas });
+      }
+    }
+
+    if (activeEntries.length > 0 && frameCount >= 2) {
+      // Collect every bone driven by at least one matched pose
+      const boneToEntries = new Map<
+        string,
+        {
+          targetObj: THREE.Object3D;
+          hasRot: boolean;
+          hasPos: boolean;
+          drivers: Array<{ values: number[]; delta: SkinFacePoseBoneDelta }>;
+        }
+      >();
+
+      for (const entry of activeEntries) {
+        for (const d of entry.deltas) {
+          if (!d?.b) continue;
+          const bLower = d.b.toLowerCase();
+          const targetObj = targetNodesByLower.get(bLower);
+          if (!targetObj) continue;
+          let bucket = boneToEntries.get(bLower);
+          if (!bucket) {
+            bucket = { targetObj, hasRot: false, hasPos: false, drivers: [] };
+            boneToEntries.set(bLower, bucket);
+          }
+          if (d.q && d.q.length === 4) bucket.hasRot = true;
+          if (d.p && d.p.length === 3) bucket.hasPos = true;
+          bucket.drivers.push({ values: entry.values, delta: d });
+        }
+      }
+
+      const times = new Float32Array(frameCount);
+      const clipDur = Math.max(0.05, sourceClip.duration || (frameCount - 1) / curveFps);
+      for (let fi = 0; fi < frameCount; fi++) {
+        times[fi] = Math.min(clipDur, fi / curveFps);
+      }
+
+      const stepQ = new THREE.Quaternion();
+      const accQ = new THREE.Quaternion();
+      const outQ = new THREE.Quaternion();
+      const accP = new THREE.Vector3();
+      const outP = new THREE.Vector3();
+
+      for (const [bLower, info] of boneToEntries.entries()) {
+        const tgtRestQ = (
+          targetLookup.restQuat.get(bLower) ?? info.targetObj.quaternion
+        ).clone().normalize();
+        const tgtRestP = (
+          targetLookup.restPos.get(bLower) ?? info.targetObj.position
+        ).clone();
+
+        const rotOut = info.hasRot ? new Float32Array(frameCount * 4) : null;
+        const posOut = info.hasPos ? new Float32Array(frameCount * 3) : null;
+        let maxRotAngle = 0;
+        let maxPosDisp = 0;
+
+        for (let fi = 0; fi < frameCount; fi++) {
+          accQ.identity();
+          accP.set(0, 0, 0);
+
+          for (const drv of info.drivers) {
+            const w = fi < drv.values.length ? drv.values[fi] : drv.values[drv.values.length - 1];
+            if (!Number.isFinite(w) || Math.abs(w) < 0.003) continue;
+            if (drv.delta.q) {
+              scalePoseDeltaQuat(
+                drv.delta.q[0],
+                drv.delta.q[1],
+                drv.delta.q[2],
+                drv.delta.q[3],
+                w,
+                stepQ
+              );
+              // Exact UE UPoseAsset additive composition: stepQ * accQ
+              accQ.premultiply(stepQ).normalize();
+            }
+            if (drv.delta.p) {
+              accP.x += drv.delta.p[0] * w;
+              accP.y += drv.delta.p[1] * w;
+              accP.z += drv.delta.p[2] * w;
+            }
+          }
+
+          if (rotOut) {
+            const clampedAcc = clampQuatAngle(accQ, (42 * Math.PI) / 180);
+            const ang = 2 * Math.acos(Math.max(-1, Math.min(1, Math.abs(clampedAcc.w))));
+            if (ang > maxRotAngle) maxRotAngle = ang;
+            outQ.copy(clampedAcc).multiply(tgtRestQ).normalize();
+            rotOut[fi * 4 + 0] = outQ.x;
+            rotOut[fi * 4 + 1] = outQ.y;
+            rotOut[fi * 4 + 2] = outQ.z;
+            rotOut[fi * 4 + 3] = outQ.w;
+          }
+
+          if (posOut) {
+            const len = accP.length();
+            if (len > maxPosDisp) maxPosDisp = len;
+            if (len > 0.045) accP.multiplyScalar(0.045 / len);
+            outP.copy(tgtRestP).add(accP);
+            posOut[fi * 3 + 0] = outP.x;
+            posOut[fi * 3 + 1] = outP.y;
+            posOut[fi * 3 + 2] = outP.z;
+          }
+        }
+
+        if (rotOut && maxRotAngle > 0.004) {
+          const tName = `${info.targetObj.name}.quaternion`;
+          emittedTrackNames.add(tName);
+          newTracks.push(
+            new THREE.QuaternionKeyframeTrack(
+              tName,
+              times.slice(),
+              normalizeQuatArrayWithContinuity(rotOut)
+            )
+          );
+        }
+        if (posOut && maxPosDisp > 0.0003) {
+          const tName = `${info.targetObj.name}.position`;
+          emittedTrackNames.add(tName);
+          newTracks.push(new THREE.VectorKeyframeTrack(tName, times.slice(), posOut));
+        }
+      }
+    }
+  }
 
   for (const track of sourceClip.tracks) {
     const { nodeName, property } = parseTrackName(track.name);

@@ -52,6 +52,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
   const [resolvedVariants, setResolvedVariants] = useState<CosmeticVariant[]>([]);
   const [loadingVariants, setLoadingVariants] = useState(false);
   const [wrapTarget, setWrapTarget] = useState<'rifle' | 'shotgun' | 'pistol' | 'vehicle'>('rifle');
+  const [companionEmoteNonce, setCompanionEmoteNonce] = useState(0);
   const isModelable3D = Boolean(
     item &&
       (item.typeValue === 'wrap' ||
@@ -65,6 +66,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
   useEffect(() => {
     let cancelled = false;
     setSelectedVariants({});
+    setCompanionEmoteNonce(0);
     setViewMode(isModelable3D ? '3d' : '2d');
     if (!item) {
       setResolvedVariants([]);
@@ -268,6 +270,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                       ? [`wrap_target:${wrapTarget}`]
                       : activeVariantTags
                   }
+                  companionEmoteTrigger={companionEmoteNonce}
                   hideAudioBar
                   onAssetLinked={onAssetLinked}
                   onNotify={onNotify}
@@ -440,6 +443,10 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                   <div className="space-y-2.5 max-h-56 overflow-y-auto pr-1">
                     {resolvedVariants.map((variant, idx) => {
                       const activeTag = selectedVariants[variant.channel];
+                      const isCompanionEmoteChannel =
+                        item.typeValue === 'sidekick' &&
+                        (variant.channel.toLowerCase().includes('emote') ||
+                          (variant.type || '').toLowerCase().includes('gesto'));
                       return (
                         <div
                           key={`${variant.channel}-${idx}`}
@@ -454,18 +461,31 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                               return (
                                 <button
                                   key={opt.tag}
-                                  onClick={() =>
+                                  onClick={() => {
+                                    if (isCompanionEmoteChannel) {
+                                      setViewMode('3d');
+                                      if (variant.options.length > 1) {
+                                        setSelectedVariants((prev) => ({
+                                          ...prev,
+                                          [variant.channel]: opt.tag,
+                                        }));
+                                      }
+                                      setCompanionEmoteNonce((n) => n + 1);
+                                      return;
+                                    }
                                     setSelectedVariants((prev) => {
                                       const next = { ...prev };
                                       if (isSelected) delete next[variant.channel];
                                       else next[variant.channel] = opt.tag;
                                       return next;
-                                    })
-                                  }
+                                    });
+                                  }}
                                   className={`flex items-center gap-1.5 px-2 py-1 rounded-lg border text-xs transition-all cursor-pointer ${
-                                    isSelected
-                                      ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100 font-semibold'
-                                      : 'bg-slate-950/70 border-slate-700/80 text-slate-300 hover:border-slate-500'
+                                    isCompanionEmoteChannel
+                                      ? 'bg-violet-500/20 border-violet-400/60 text-violet-100 hover:bg-violet-500/35 font-semibold'
+                                      : isSelected
+                                        ? 'bg-cyan-500/25 border-cyan-400 text-cyan-100 font-semibold'
+                                        : 'bg-slate-950/70 border-slate-700/80 text-slate-300 hover:border-slate-500'
                                   }`}
                                 >
                                   {opt.image && (
@@ -474,6 +494,9 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                                       alt={opt.name || opt.tag}
                                       className="w-5 h-5 rounded object-cover"
                                     />
+                                  )}
+                                  {isCompanionEmoteChannel && (
+                                    <Sparkles className="w-3.5 h-3.5 text-pink-300 shrink-0" />
                                   )}
                                   <span>{opt.name || opt.tag}</span>
                                 </button>

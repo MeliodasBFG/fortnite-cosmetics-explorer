@@ -1511,6 +1511,205 @@ async fn test_variants_independent_cache_and_uedb_mappings_schema() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[tokio::test]
+async fn test_game_update_transition_future_ue_and_offline_pak_hotfix() {
+    let root = make_temp_dir("update_resilience");
+    let game_dir = create_fake_game_dir(&root, None);
+    let paks_dir = game_dir.join("FortniteGame").join("Content").join("Paks");
+    let manifest_path = game_dir.join("Cloud").join("cloudcontent.json");
+    fs::create_dir_all(manifest_path.parent().unwrap()).unwrap();
+    fs::write(
+        &manifest_path,
+        r#"{"AppVersionString":"++Fortnite+Release-44.00-CL-61384392-Windows"}"#,
+    )
+    .unwrap();
+
+    let db = Arc::new(Database::open(&root.join("upd.db")).unwrap());
+    let (logger, _) = PipelineLogger::with_memory_sink(LogLevel::Debug);
+
+    let env = PipelineEnvConfig {
+        game_dir: Some(game_dir.clone()),
+        config_path: root.join("published_config.json"),
+        db_path: root.join("upd.db"),
+        cache_dir: root.join("cache"),
+        api_key: None,
+        http_timeout_ms: 2_000,
+        debounce_ms: 30_000,
+        log_level: LogLevel::Debug,
+        log_file: None,
+        cue4parse_bridge_path: None,
+        export_concurrency: 2,
+    };
+
+    let key_44 = "a".repeat(64);
+    let key_45 = "b".repeat(64);
+    let dyn_key_hotfix = "d".repeat(64);
+
+    let transport = FixtureHttpTransport::default();
+    let api_url = "https://fixture.local/aes";
+    let dippy_url = "https://fixture.local/dippy";
+    let fn_url = "https://fixture.local/fnlookup";
+    let map_url = "https://fixture.local/mappings";
+
+    transport.set_response(
+        api_url,
+        200,
+        format!(
+            r#"{{"status":200,"data":{{"build":"++Fortnite+Release-44.00-CL-61384392-Windows","mainKey":"0x{}","dynamicKeys":[]}}}}"#,
+            key_44
+        )
+        .into_bytes(),
+    );
+    transport.set_response(
+        map_url,
+        200,
+        r#"[{"url":"https://fixture.local/mappings/44.00.usmap","meta":{"version":"++Fortnite+Release-44.00"}}]"#
+            .as_bytes()
+            .to_vec(),
+    );
+    transport.set_response(
+        "https://fixture.local/mappings/44.00.usmap",
+        200,
+        read_fixture_bytes("mappings_current_ue58.usmap"),
+    );
+
+    let backend = Arc::new(
+        MockCue4ParseBackend::new(vec![&key_44, &key_45]).with_cosmetics(vec![
+            GameCosmeticAssetRecord {
+                id: "Companion_MarlinYeast".to_string(),
+                asset_path: "CosmeticCompanions/Content/Assets/Pets/MarlinYeast/Companion_MarlinYeast".to_string(),
+                class_name: "AthenaCosmeticItemDefinition".to_string(),
+                display_name: Some("El Gato con Botas".to_string()),
+                description: None,
+                type_value: "sidekick".to_string(),
+                rarity_value: "epic".to_string(),
+                series_backend: None,
+                set_backend: None,
+                mesh_asset_path: Some("CosmeticCompanions/Content/Assets/Pets/MarlinYeast/Companion_MarlinYeast".to_string()),
+                has_mesh_asset: true,
+                icon_path: None,
+            },
+        ]),
+    );
+
+    let mut opts = OrchestratorOptions::from_env(&env);
+    opts.detection_overrides.disable_host_discovery = true;
+    opts.detection_overrides.game_dir = Some(game_dir.clone());
+    opts.detection_overrides.manifest_files = vec![manifest_path.clone()];
+    opts.key_endpoints.fortnite_api_url = api_url.to_string();
+    opts.key_endpoints.dippyshere_url = dippy_url.to_string();
+    opts.key_endpoints.fnlookup_url = fn_url.to_string();
+    opts.mappings_index_url = map_url.to_string();
+    opts.retry_base_backoff = Duration::from_millis(1);
+    opts.enrich_external_metadata = false;
+
+    let quarantine = Arc::new(ProviderQuarantine::new(logger.clone()));
+    let orch = PipelineOrchestrator::new(
+        env.clone(),
+        opts,
+        transport.clone(),
+        Arc::clone(&backend) as Arc<dyn Cue4ParseBackend>,
+        Arc::clone(&db),
+        quarantine,
+        logger,
+    );
+
+    // 1. Initial 44.00 cycle succeeds & user marks favorite
+    let r44 = orch.run_cycle(false).await;
+    assert_eq!(r44.exit_code, PipelineExitCode::Ok.code());
+    assert_eq!(r44.build.as_deref(), Some("44.00"));
+    assert!(db.toggle_favorite("Companion_MarlinYeast").unwrap());
+
+    // 2. Simulate Fortnite updating to 45.00 with a future UE 5.9 v5 .usmap!
+    fs::write(
+        &manifest_path,
+        r#"{"AppVersionString":"++Fortnite+Release-45.00-CL-70000001-Windows"}"#,
+    )
+    .unwrap();
+
+    // Synthesize a valid v5 .usmap explicitly declaring UE 5.9 (newer than heuristic 5.8)
+    let mut usmap_ue59 = Vec::new();
+    usmap_ue59.extend_from_slice(&0x30C4u16.to_le_bytes()); // USMAP_MAGIC
+    usmap_ue59.push(5u8); // EUsmapVersion.EngineVersioning
+    usmap_ue59.extend_from_slice(&1u32.to_le_bytes()); // bHasVersioning = true
+    usmap_ue59.extend_from_slice(&522i32.to_le_bytes()); // UE4
+    usmap_ue59.extend_from_slice(&1019i32.to_le_bytes()); // UE5 future
+    usmap_ue59.extend_from_slice(&0u32.to_le_bytes()); // custom versions
+    usmap_ue59.extend_from_slice(&0u32.to_le_bytes()); // net CL
+    usmap_ue59.extend_from_slice(&5u16.to_le_bytes()); // engine major = 5
+    usmap_ue59.extend_from_slice(&9u16.to_le_bytes()); // engine minor = 9
+    usmap_ue59.extend_from_slice(&0u16.to_le_bytes()); // engine patch = 0
+    usmap_ue59.push(0u8); // compression = None
+    let payload = [0u8; 12];
+    usmap_ue59.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    usmap_ue59.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    usmap_ue59.extend_from_slice(&payload);
+
+    transport.set_response(
+        api_url,
+        200,
+        format!(
+            r#"{{"status":200,"data":{{"build":"++Fortnite+Release-45.00-CL-70000001-Windows","mainKey":"0x{}","dynamicKeys":[]}}}}"#,
+            key_45
+        )
+        .into_bytes(),
+    );
+    transport.set_response(
+        map_url,
+        200,
+        r#"[{"url":"https://fixture.local/mappings/45.00-ue59.usmap","meta":{"version":"++Fortnite+Release-45.00"}}]"#
+            .as_bytes()
+            .to_vec(),
+    );
+    transport.set_response(
+        "https://fixture.local/mappings/45.00-ue59.usmap",
+        200,
+        usmap_ue59,
+    );
+
+    let r45 = orch.run_cycle(false).await;
+    assert_eq!(r45.exit_code, PipelineExitCode::Ok.code(), "45.00 + UE 5.9 update must succeed: {}", r45.message);
+    assert_eq!(r45.build.as_deref(), Some("45.00"));
+    assert!(!r45.degraded);
+    assert!(orch.status().mappings_valid, "future verified UE 5.9 .usmap must report mappings_valid = true");
+    // User favorite MUST survive build update untouched!
+    assert!(
+        db.get_cosmetic_by_id("Companion_MarlinYeast")
+            .unwrap()
+            .unwrap()
+            .is_favorite
+    );
+
+    // 3. Unchanged restart must skip cleanly
+    let r45_skip = orch.run_cycle(false).await;
+    assert!(r45_skip.skipped_already_resolved);
+
+    // 4. Simulate an OFFLINE mid-patch hotfix pak added while the app was closed (build stays 45.00)
+    fs::write(paks_dir.join("pakchunk1001-WindowsClient.pak"), b"NEW_HOTFIX_PAK_DATA").unwrap();
+    transport.set_response(
+        api_url,
+        200,
+        format!(
+            r#"{{"status":200,"data":{{"build":"++Fortnite+Release-45.00-CL-70000001-Windows","mainKey":"0x{}","dynamicKeys":[{{"pakFilename":"pakchunk1001-WindowsClient.pak","pakGuid":"11111111222222223333333344444444","key":"0x{}"}}]}}}}"#,
+            key_45, dyn_key_hotfix
+        )
+        .into_bytes(),
+    );
+
+    let r45_hotfix = orch.run_cycle(false).await;
+    assert_eq!(r45_hotfix.exit_code, PipelineExitCode::Ok.code());
+    assert!(
+        !r45_hotfix.skipped_already_resolved,
+        "offline pak hotfix must trigger fresh dynamicKey resolution instead of skipping"
+    );
+    assert_eq!(
+        r45_hotfix.published_config.as_ref().unwrap().dynamic_keys.len(),
+        1
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 // =========================================================================
 // 9. Optional real local Fortnite integration test (ignored by default)
 // =========================================================================

@@ -2815,9 +2815,10 @@ impl Database {
             );
         }
 
-        // One-time export-epoch cache refresh (v6: genuine Fortnite Lobby Idle embedded on skins,
-        // refined 2D flipbook face proportions for Alastor, and facial animation tracks on emotes)
-        const TARGET_EXPORT_EPOCH: &str = "v6";
+        // One-time export-epoch cache refresh (v7: UPoseAsset facial animations on skins in LobbyIdle &
+        // Emotes, per-skin skinFacePoses + emote faceCurves, MetaHuman parent-aligned facial deltas,
+        // and complete Sidekick facial animations, hat choreography, extra clips, VFX & dilating eyes)
+        const TARGET_EXPORT_EPOCH: &str = "v7";
         let current_epoch: Option<String> = conn
             .query_row(
                 "SELECT value FROM pipeline_state WHERE key = 'model_export_epoch'",
@@ -2870,9 +2871,9 @@ impl Database {
             );
         }
 
-        // One-time Sidekick/Companion cache refresh (v1: head/body-locked attach_emote_* accessories,
-        // world-aligned delta idle retargeting, default channel variants, VertexCrunch & Hide Element culling)
-        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v5";
+        // One-time Sidekick/Companion cache refresh (v7: UPoseAsset facial animations in idle/emote/extras,
+        // animated hat-in-paws choreography, companion VFX/props metadata, & dynamic dilating puppy eyes)
+        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v7";
         let current_sidekick_epoch: Option<String> = conn
             .query_row(
                 "SELECT value FROM pipeline_state WHERE key = 'sidekick_export_epoch'",

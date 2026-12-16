@@ -29,6 +29,7 @@ import {
   User,
   Music,
   PawPrint,
+  Sparkles,
 } from 'lucide-react';
 import type {
   CosmeticItem,
@@ -138,6 +139,12 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const pendingSwingSlotRef = useRef<{ slot: 'A' | 'B'; cosmeticId: string } | null>(null);
   const [pickaxeSwingA, setPickaxeSwingA] = useState<StudioPickaxeSwingRequest | null>(null);
   const [pickaxeSwingB, setPickaxeSwingB] = useState<StudioPickaxeSwingRequest | null>(null);
+  const [sidekickEmoteNonceA, setSidekickEmoteNonceA] = useState(0);
+  const [sidekickEmoteNonceB, setSidekickEmoteNonceB] = useState(0);
+  const [sidekickAnimReqA, setSidekickAnimReqA] = useState<{ clipName: string; nonce: number } | null>(null);
+  const [sidekickAnimReqB, setSidekickAnimReqB] = useState<{ clipName: string; nonce: number } | null>(null);
+  const [sidekickVoiceLabel, setSidekickVoiceLabel] = useState<string | null>(null);
+  const sidekickVoiceTimerRef = useRef<number | null>(null);
   const [swingLoading, setSwingLoading] = useState(false);
   const [studioAudioTracks, setStudioAudioTracks] = useState<ExportedAudioTrack[]>([]);
   const [studioMuted, setStudioMuted] = useState(false);
@@ -560,8 +567,57 @@ export const StudioPage: React.FC<StudioPageProps> = ({
       sfx.currentTime = 0;
       notifyForegroundAudioStart('studio-sfx');
       await sfx.play().catch(() => {});
+      return chosen;
     } catch {
-      // Non-fatal if cosmetic has no audio
+      return null;
+    }
+  };
+
+  const triggerSidekickEmote = (slot: 'A' | 'B') => {
+    const locker = slot === 'A' ? lockerA : lockerB;
+    const sidekick = locker.sidekick?.cosmetic;
+    if (!sidekick) return;
+    if (slot === 'A') setSidekickEmoteNonceA((n) => n + 1);
+    else setSidekickEmoteNonceB((n) => n + 1);
+    void playCosmeticSfx(sidekick.id, ['companion_emote', 'emote'], false);
+  };
+
+  const triggerSidekickClip = (slot: 'A' | 'B', clipName: string) => {
+    const locker = slot === 'A' ? lockerA : lockerB;
+    const sidekick = locker.sidekick?.cosmetic;
+    if (!sidekick) return;
+    if (slot === 'A') {
+      setSidekickAnimReqA((prev) => ({ clipName, nonce: (prev?.nonce ?? 0) + 1 }));
+    } else {
+      setSidekickAnimReqB((prev) => ({ clipName, nonce: (prev?.nonce ?? 0) + 1 }));
+    }
+    if (clipName === 'CompanionEmote') {
+      void playCosmeticSfx(sidekick.id, ['companion_emote', 'emote'], false);
+    } else if (clipName !== 'LobbyIdle') {
+      void playCosmeticSfx(sidekick.id, ['companion_voice', 'pet_sfx', 'voice'], false);
+    }
+  };
+
+  const triggerSidekickVoice = async (slot: 'A' | 'B') => {
+    const locker = slot === 'A' ? lockerA : lockerB;
+    const sidekick = locker.sidekick?.cosmetic;
+    if (!sidekick) return;
+    const played = await playCosmeticSfx(
+      sidekick.id,
+      ['companion_voice', 'pet_sfx', 'voice', 'voz'],
+      true
+    );
+    if (played) {
+      setSidekickVoiceLabel(played.label);
+      if (sidekickVoiceTimerRef.current) window.clearTimeout(sidekickVoiceTimerRef.current);
+      const ms = Math.max(1800, Math.min(4500, Math.round((played.duration || 2.2) * 1000)));
+      sidekickVoiceTimerRef.current = window.setTimeout(() => setSidekickVoiceLabel(null), ms);
+    } else {
+      onNotify(
+        'Sin líneas de voz disponibles',
+        `"${sidekick.name}" no tiene frases o sonidos reproducibles en los paks actuales.`,
+        'info'
+      );
     }
   };
 
@@ -1223,6 +1279,27 @@ export const StudioPage: React.FC<StudioPageProps> = ({
             </button>
           )}
 
+          {activeLocker.sidekick && (
+            <>
+              <button
+                onClick={() => triggerSidekickEmote(editingSlot)}
+                className="px-3 py-2 rounded-xl bg-gradient-to-r from-violet-500 to-pink-500 hover:from-violet-400 hover:to-pink-400 text-white font-black text-xs flex items-center gap-1.5 shadow-lg cursor-pointer"
+                title="Hacer el gesto de compañero oficial con su audio original de Fortnite"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>Gesto compañero</span>
+              </button>
+              <button
+                onClick={() => triggerSidekickVoice(editingSlot)}
+                className="px-3 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+                title="Reproducir una frase o sonido original de esta mascota desde los archivos del juego"
+              >
+                <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                <span>{sidekickVoiceLabel ?? 'Voz mascota'}</span>
+              </button>
+            </>
+          )}
+
           {studioAudioTracks.length > 0 && (
             <div className="flex items-center gap-2 bg-slate-900 border border-emerald-500/35 rounded-xl px-2.5 py-1.5">
               <button
@@ -1556,6 +1633,58 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                       Ver solo pico
                     </button>
                   )}
+                </div>
+              )}
+
+              {activeTab === 'sidekick' && activeLocker.sidekick && (
+                <div className="space-y-1.5">
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <button
+                      onClick={() => triggerSidekickEmote(editingSlot)}
+                      className="flex-1 py-1.5 px-2.5 rounded-xl bg-gradient-to-r from-violet-500 to-pink-500 hover:from-violet-400 hover:to-pink-400 text-white font-black text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <span>Gesto de compañero</span>
+                    </button>
+                    <button
+                      onClick={() => triggerSidekickVoice(editingSlot)}
+                      className="flex-1 py-1.5 px-2.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 font-bold text-[11px] flex items-center justify-center gap-1.5 cursor-pointer"
+                    >
+                      <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                      <span>{sidekickVoiceLabel ?? 'Voz / Sonido'}</span>
+                    </button>
+                  </div>
+                  {(() => {
+                    const available = ['LobbyIdle', 'Interact', 'ReactHappy', 'ActionExtra'].filter(
+                      (name) =>
+                        activeLocker.sidekick?.asset.animations.some((c) => c.name === name)
+                    );
+                    if (available.length <= 1) return null;
+                    return (
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {available.map((clipName) => {
+                          const label =
+                            clipName === 'LobbyIdle'
+                              ? 'Espera'
+                              : clipName === 'Interact'
+                                ? 'Saludo'
+                                : clipName === 'ReactHappy'
+                                  ? 'Feliz'
+                                  : 'Acción';
+                          return (
+                            <button
+                              key={clipName}
+                              onClick={() => triggerSidekickClip(editingSlot, clipName)}
+                              className="px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 border border-violet-500/30 text-violet-200 hover:text-white text-[10px] font-bold cursor-pointer"
+                              title={`Reproducir animación real "${label}" de la mascota`}
+                            >
+                              {label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
 
@@ -2020,6 +2149,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
               emoteSource={emoteA}
               lockerSources={lockerSourcesA}
               pickaxeSwing={pickaxeSwingA}
+              sidekickEmoteNonce={sidekickEmoteNonceA}
+              sidekickAnimRequest={sidekickAnimReqA}
               preferredStandaloneSlot={
                 activeTab !== 'skin' && activeTab !== 'emote' ? activeTab : null
               }
@@ -2040,6 +2171,8 @@ export const StudioPage: React.FC<StudioPageProps> = ({
                 emoteSource={emoteB}
                 lockerSources={lockerSourcesB}
                 pickaxeSwing={pickaxeSwingB}
+                sidekickEmoteNonce={sidekickEmoteNonceB}
+                sidekickAnimRequest={sidekickAnimReqB}
                 preferredStandaloneSlot={
                   activeTab !== 'skin' && activeTab !== 'emote' ? activeTab : null
                 }

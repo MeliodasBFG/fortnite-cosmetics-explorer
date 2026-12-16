@@ -177,8 +177,9 @@ impl<T: HttpTransport + Clone + 'static> PipelineOrchestrator<T> {
             .ok()
             .flatten();
 
-        // Persistence check: skip redundant cycle if this exact build is already resolved & valid
-        // AND game inventory has already been populated (when inventory enumeration is enabled).
+        // Persistence check: skip redundant cycle if this exact build is already resolved & valid,
+        // game inventory is populated, AND Content/Paks + manifest did not mutate offline (mid-patch hotfix).
+        let mut paks_mutated_offline = false;
         if !force {
             if let Some(ref cfg) = current_cfg {
                 let already_recorded = prev_resolved_build.as_deref() == Some(detected.build.as_str());
@@ -186,24 +187,48 @@ impl<T: HttpTransport + Clone + 'static> PipelineOrchestrator<T> {
                 let inventory_ready = !self.options.enumerate_inventory
                     || self.db.count_game_inventory_cosmetics().unwrap_or(0) > 0;
                 if already_recorded && cfg.build == detected.build && usmap_ok && inventory_ready {
-                    self.logger.debug(
-                        "pipeline_cycle_skipped_up_to_date",
-                        Some(&detected.build),
-                        Some(&cfg.provider),
-                        None,
-                        Some("Installed build already resolved and published; skipping redundant cycle"),
+                    let prev_fp = self
+                        .db
+                        .get_pipeline_state(STATE_RESOLVED_FINGERPRINT)
+                        .ok()
+                        .flatten();
+                    let cur_fp = compute_watch_fingerprint(
+                        &detected.paks_dir,
+                        detected.manifest_path.as_deref(),
                     );
-                    return CycleOutcome {
-                        exit_code: PipelineExitCode::Ok.code(),
-                        skipped_already_resolved: true,
-                        build: Some(detected.build),
-                        provider: Some(cfg.provider.clone()),
-                        published_config: Some(cfg.clone()),
-                        cosmetics_enumerated: 0,
-                        cosmetics_enriched: 0,
-                        degraded: false,
-                        message: "Build already resolved; skipped duplicate cycle".to_string(),
-                    };
+                    if let Some(ref saved_fp) = prev_fp {
+                        if !saved_fp.is_empty() && saved_fp != &cur_fp {
+                            paks_mutated_offline = true;
+                            self.logger.info(
+                                "pipeline_offline_pak_change_detected",
+                                Some(&detected.build),
+                                Some(&cfg.provider),
+                                None,
+                                Some("Content/Paks or manifest changed while app was closed; refreshing keys and inventory"),
+                            );
+                        }
+                    }
+
+                    if !paks_mutated_offline {
+                        self.logger.debug(
+                            "pipeline_cycle_skipped_up_to_date",
+                            Some(&detected.build),
+                            Some(&cfg.provider),
+                            None,
+                            Some("Installed build already resolved and published; skipping redundant cycle"),
+                        );
+                        return CycleOutcome {
+                            exit_code: PipelineExitCode::Ok.code(),
+                            skipped_already_resolved: true,
+                            build: Some(detected.build),
+                            provider: Some(cfg.provider.clone()),
+                            published_config: Some(cfg.clone()),
+                            cosmetics_enumerated: 0,
+                            cosmetics_enriched: 0,
+                            degraded: false,
+                            message: "Build already resolved; skipped duplicate cycle".to_string(),
+                        };
+                    }
                 }
             }
         }
@@ -235,7 +260,10 @@ impl<T: HttpTransport + Clone + 'static> PipelineOrchestrator<T> {
 
         let mut validated_key_holder = None;
         let key_res = key_resolver
-            .resolve_and_validate_with_options(&detected.build, force, |candidate| {
+            .resolve_and_validate_with_options(
+                &detected.build,
+                force || paks_mutated_offline,
+                |candidate| {
                 let validated = key_validator.validate(&detected, candidate)?;
                 validated_key_holder = Some(validated);
                 Ok(())
@@ -625,7 +653,16 @@ impl<T: HttpTransport + Clone + 'static> PipelineOrchestrator<T> {
                         .and_then(|b| crate::pipeline::mappings_resolver::parse_usmap_header(&b).ok())
                         .map(|h| {
                             h.declared_ue_version
-                                .map(|ue| ue == det.expected_ue_version)
+                                .map(|ue| {
+                                    ue == det.expected_ue_version
+                                        || (det.source
+                                            != crate::pipeline::build_detector::BuildSource::BuildVersion
+                                            && (ue.major, ue.minor)
+                                                >= (
+                                                    det.expected_ue_version.major,
+                                                    det.expected_ue_version.minor,
+                                                ))
+                                })
                                 .unwrap_or(!h.has_versioning && h.compressed_size > 0)
                         })
                         .unwrap_or(false)

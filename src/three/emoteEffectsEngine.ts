@@ -30,6 +30,17 @@ export interface EmoteMetadata {
   duration: number;
   props: EmotePropMeta[];
   vfx: EmoteVfxMeta[];
+  faceCurveFps?: number;
+  faceCurves?: Record<string, number[]>;
+}
+
+export interface CompanionEyeAnimMeta {
+  materialName: string;
+  clipName: string;
+  minVal: number;
+  maxVal: number;
+  dilatedPngBase64: string;
+  keys: Array<[number, number]>;
 }
 
 export function extractEmoteMetadata(root: THREE.Object3D | null | undefined): EmoteMetadata | null {
@@ -40,6 +51,36 @@ export function extractEmoteMetadata(root: THREE.Object3D | null | undefined): E
   for (const child of root.children) {
     if (child.userData?.emoteMetadata) {
       return child.userData.emoteMetadata as EmoteMetadata;
+    }
+  }
+  return null;
+}
+
+export function extractCompanionEmoteMetadata(
+  root: THREE.Object3D | null | undefined
+): EmoteMetadata | null {
+  if (!root) return null;
+  if (root.userData?.companionEmoteMetadata) {
+    return root.userData.companionEmoteMetadata as EmoteMetadata;
+  }
+  for (const child of root.children) {
+    if (child.userData?.companionEmoteMetadata) {
+      return child.userData.companionEmoteMetadata as EmoteMetadata;
+    }
+  }
+  return null;
+}
+
+export function extractCompanionEyeAnim(
+  root: THREE.Object3D | null | undefined
+): CompanionEyeAnimMeta | null {
+  if (!root) return null;
+  if (root.userData?.companionEyeAnim) {
+    return root.userData.companionEyeAnim as CompanionEyeAnimMeta;
+  }
+  for (const child of root.children) {
+    if (child.userData?.companionEyeAnim) {
+      return child.userData.companionEyeAnim as CompanionEyeAnimMeta;
     }
   }
   return null;
@@ -751,6 +792,21 @@ export class EmoteEffectsController {
     this.update(0);
   }
 
+  public setEnabled(enabled: boolean): void {
+    this.vfxRoot.visible = enabled;
+    if (!enabled) {
+      for (const pt of this.propTargets) {
+        for (const obj of pt.objects) {
+          obj.visible = false;
+        }
+      }
+      for (const em of this.emitters) {
+        em.anchor.visible = false;
+        em.light.intensity = 0;
+      }
+    }
+  }
+
   public update(currentTime: number): void {
     const totalDur = Math.max(0.05, this.meta.duration || 1);
     const t = ((currentTime % totalDur) + totalDur) % totalDur;
@@ -926,5 +982,205 @@ export class EmoteEffectsController {
     this.glowTex.dispose();
     this.starTex.dispose();
     this.beamTex.dispose();
+  }
+}
+
+interface EyeMaterialBinding {
+  mat: THREE.MeshStandardMaterial;
+  originalMap: THREE.Texture | null;
+  canvas: HTMLCanvasElement;
+  ctx: CanvasRenderingContext2D;
+  blendTexture: THREE.CanvasTexture;
+  usingBlend: boolean;
+}
+
+/**
+ * Drives dynamic pupil dilation on Sidekick / Companion eye materials (such as Puss in Boots's
+ * iconic giant glossy puppy-eye dilation during his `CompanionEmote`) from the genuine
+ * `pupil_size` animation float curve extracted from Fortnite's paks.
+ */
+export class CompanionDynamicEyeController {
+  private readonly meta: CompanionEyeAnimMeta;
+  private readonly bindings: EyeMaterialBinding[] = [];
+  private dilatedImg: HTMLImageElement | null = null;
+  private dilatedReady = false;
+  private lastWeight = -1;
+  private disposed = false;
+
+  constructor(root: THREE.Object3D, meta: CompanionEyeAnimMeta) {
+    this.meta = meta;
+    if (typeof document === 'undefined' || !meta.dilatedPngBase64 || !meta.keys?.length) {
+      return;
+    }
+
+    const wantedLower = (meta.materialName || '').trim().toLowerCase();
+    const seen = new Set<THREE.Material>();
+    const exactMatches: THREE.MeshStandardMaterial[] = [];
+    const fallbackEyeMatches: THREE.MeshStandardMaterial[] = [];
+
+    root.traverse((obj) => {
+      if (!(obj as THREE.Mesh).isMesh) return;
+      const mesh = obj as THREE.Mesh;
+      const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
+      for (const m of mats) {
+        if (!m || seen.has(m)) continue;
+        seen.add(m);
+        const std = m as THREE.MeshStandardMaterial;
+        if (!std || !('map' in std)) continue;
+        const nameLower = (std.name || '').trim().toLowerCase();
+        if (wantedLower && (nameLower === wantedLower || nameLower.includes(wantedLower))) {
+          exactMatches.push(std);
+        } else if (
+          std.map &&
+          /(?:^|_)eyes?(?:$|_)/i.test(nameLower) &&
+          !/(?:shell|cornea|lash|brow|occlusion|wet|tear)/i.test(nameLower)
+        ) {
+          fallbackEyeMatches.push(std);
+        }
+      }
+    });
+
+    const targets = exactMatches.length > 0 ? exactMatches : fallbackEyeMatches;
+    for (const mat of targets) {
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) continue;
+
+      const origMap = mat.map ?? null;
+      const blendTexture = new THREE.CanvasTexture(canvas);
+      blendTexture.colorSpace = origMap?.colorSpace ?? THREE.SRGBColorSpace;
+      blendTexture.flipY = origMap ? origMap.flipY : false;
+      blendTexture.wrapS = origMap?.wrapS ?? THREE.ClampToEdgeWrapping;
+      blendTexture.wrapT = origMap?.wrapT ?? THREE.ClampToEdgeWrapping;
+      blendTexture.anisotropy = origMap?.anisotropy ?? 4;
+
+      this.bindings.push({
+        mat,
+        originalMap: origMap,
+        canvas,
+        ctx,
+        blendTexture,
+        usingBlend: false,
+      });
+    }
+
+    if (this.bindings.length > 0) {
+      const img = new Image();
+      img.onload = () => {
+        if (this.disposed) return;
+        this.dilatedReady = true;
+        if (this.lastWeight > 0.02) {
+          const w = this.lastWeight;
+          this.lastWeight = -1;
+          this.applyWeight(w);
+        }
+      };
+      img.src = `data:image/png;base64,${meta.dilatedPngBase64}`;
+      this.dilatedImg = img;
+    }
+  }
+
+  private sampleCurve(timeSec: number): number {
+    const keys = this.meta.keys;
+    if (!keys || keys.length === 0) return 0;
+    if (keys.length === 1) return keys[0][1];
+    if (timeSec <= keys[0][0]) return keys[0][1];
+    if (timeSec >= keys[keys.length - 1][0]) return keys[keys.length - 1][1];
+
+    let lo = 0;
+    let hi = keys.length - 1;
+    while (lo + 1 < hi) {
+      const mid = (lo + hi) >> 1;
+      if (keys[mid][0] <= timeSec) lo = mid;
+      else hi = mid;
+    }
+    const dt = keys[hi][0] - keys[lo][0];
+    if (dt <= 1e-5) return keys[lo][1];
+    const alpha = (timeSec - keys[lo][0]) / dt;
+    return keys[lo][1] + (keys[hi][1] - keys[lo][1]) * alpha;
+  }
+
+  private applyWeight(weight: number): void {
+    const w = Math.max(0, Math.min(1, weight));
+    if (Math.abs(w - this.lastWeight) < 0.025 && (w > 0.02 || this.lastWeight <= 0.02)) {
+      return;
+    }
+    this.lastWeight = w;
+
+    if (w <= 0.02) {
+      for (const b of this.bindings) {
+        if (b.usingBlend) {
+          b.mat.map = b.originalMap;
+          b.mat.needsUpdate = true;
+          b.usingBlend = false;
+        }
+      }
+      return;
+    }
+
+    if (!this.dilatedReady || !this.dilatedImg) return;
+    // Smoothstep S-curve for buttery DreamWorks-style pupil expansion
+    const smoothW = w * w * (3 - 2 * w);
+
+    for (const b of this.bindings) {
+      const { ctx, canvas } = b;
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const origImg = b.originalMap?.image as CanvasImageSource | undefined;
+      if (origImg) {
+        try {
+          ctx.globalAlpha = 1.0;
+          ctx.drawImage(origImg, 0, 0, canvas.width, canvas.height);
+        } catch {
+          ctx.fillStyle = '#e8e4dc';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+        }
+      }
+      ctx.globalAlpha = smoothW;
+      ctx.drawImage(this.dilatedImg, 0, 0, canvas.width, canvas.height);
+      ctx.globalAlpha = 1.0;
+      b.blendTexture.needsUpdate = true;
+
+      if (!b.usingBlend) {
+        b.mat.map = b.blendTexture;
+        b.mat.needsUpdate = true;
+        b.usingBlend = true;
+      }
+    }
+  }
+
+  public update(timeSec: number, active: boolean): void {
+    if (this.disposed || this.bindings.length === 0) return;
+    if (!active) {
+      this.applyWeight(0);
+      return;
+    }
+    const raw = this.sampleCurve(timeSec);
+    const minV = Number.isFinite(this.meta.minVal) ? this.meta.minVal : 0;
+    const maxV = Number.isFinite(this.meta.maxVal) ? this.meta.maxVal : 1;
+    const span = Math.max(0.05, maxV - minV);
+    const norm = Math.max(0, Math.min(1, (raw - minV) / span));
+    this.applyWeight(norm);
+  }
+
+  public reset(): void {
+    if (this.disposed) return;
+    this.applyWeight(0);
+  }
+
+  public dispose(): void {
+    if (this.disposed) return;
+    this.disposed = true;
+    for (const b of this.bindings) {
+      if (b.usingBlend) {
+        b.mat.map = b.originalMap;
+        b.mat.needsUpdate = true;
+        b.usingBlend = false;
+      }
+      b.blendTexture.dispose();
+    }
+    this.bindings.length = 0;
+    this.dilatedImg = null;
   }
 }

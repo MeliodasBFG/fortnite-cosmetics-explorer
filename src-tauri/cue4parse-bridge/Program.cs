@@ -1042,10 +1042,11 @@ public static class Program
             var candidates = ResolveEmoteAnimations(rootObj);
             if (candidates.Count > 0)
             {
+                var baseEmotePoseAsset = ResolveDefaultBaseHeadPoseAsset(provider, isFemale: false);
                 string? lastErr = null;
                 foreach (var animAsset in candidates)
                 {
-                    var animErr = ExportEmoteAnimationWithPropsAndVfx(animAsset, safeName, outGlbPath, extraToyProps);
+                    var animErr = ExportEmoteAnimationWithPropsAndVfx(animAsset, safeName, outGlbPath, extraToyProps, baseEmotePoseAsset);
                     if (animErr is null)
                     {
                         WriteJson(new { ok = true, gltfPath = outGlbPath, exportedFiles = new[] { outGlbPath } });
@@ -1119,23 +1120,50 @@ public static class Program
             return Task.FromResult(0);
         }
 
-        // 2b. Resolve genuine Fortnite Lobby Idle animation:
+        // 2b. Resolve genuine Fortnite Lobby Idle animation + UPoseAsset facial rig + Companion Emotes/Extras:
         // - Outfits: FrontendAnimMontageIdleOverride -> DefaultMontageLookupTable -> official Male/Female BR idle
-        // - Companions/Sidekicks: AnimTableAsset (ProxyTable RuntimeValues) -> Companion Idle/Lobby sequence
+        //            + Head UPoseAsset + DefaultFaceIdle_Frontend_Add facial idle + embedded skinFacePoses for Studio emotes!
+        // - Companions/Sidekicks: AnimTableAsset -> LobbyIdle + CAS_*_Emote -> CompanionEmote + Interact/React/Action clips
+        //                         + Companion UPoseAsset + Emote VFX/Props + dilating pupil_size eye shader curves!
         UAnimationAsset? lobbyIdleAnim = null;
         UAnimationAsset? companionBasePoseAnim = null;
         UAnimationAsset? companionTailAnim = null;
+        UAnimationAsset? companionEmoteAnim = null;
+        PoseAssetData? resolvedPoseAsset = null;
+        UAnimationAsset? facialIdleAnim = null;
+        List<(string ClipName, UAnimationAsset Anim)>? companionExtraAnims = null;
         bool isCompanion = rootObj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
-        if (rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase))
+        bool isCharacter = rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase);
+        if (isCharacter)
         {
             lobbyIdleAnim = ResolveSkinLobbyIdleAnimation(provider, rootObj);
+            resolvedPoseAsset = ResolveSkinHeadPoseAsset(provider, rootObj, parts);
+            facialIdleAnim = ResolveSkinFacialIdleSequence(provider, rootObj, parts);
         }
         else if (isCompanion)
         {
             lobbyIdleAnim = ResolveCompanionIdleAnimation(provider, rootObj, out companionBasePoseAnim, out companionTailAnim);
+            companionEmoteAnim = ResolveCompanionEmoteAnimation(provider, rootObj, req.VariantTags);
+            resolvedPoseAsset = ResolveCompanionPoseAsset(provider, rootObj, parts);
+            facialIdleAnim = ResolveDefaultFacialIdleAsset(provider);
+            companionExtraAnims = ResolveCompanionExtraAnimations(provider, rootObj, lobbyIdleAnim, companionEmoteAnim);
         }
 
-        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim, isCompanion, companionBasePoseAnim, companionTailAnim);
+        var meshErr = ExportMergedMeshPartsToGlb(
+            provider,
+            rootObj,
+            safeName,
+            parts,
+            variantState,
+            outGlbPath,
+            lobbyIdleAnim,
+            isCompanion,
+            companionBasePoseAnim,
+            companionTailAnim,
+            companionEmoteAnim,
+            resolvedPoseAsset,
+            facialIdleAnim,
+            companionExtraAnims);
         if (meshErr is not null)
         {
             WriteJson(new { ok = false, error = meshErr });
@@ -2595,12 +2623,792 @@ public static class Program
         return null;
     }
 
+    private sealed record PoseAssetBoneDelta(string BoneName, FVector Location, FQuat Rotation);
+
+    private sealed class PoseAssetData
+    {
+        public Dictionary<string, List<PoseAssetBoneDelta>> PosesByName { get; } = new(StringComparer.OrdinalIgnoreCase);
+        public Dictionary<string, Quaternion> ParentWorldRestGltfByBone { get; } = new(StringComparer.OrdinalIgnoreCase);
+    }
+
+    private static Quaternion AlignPoseDeltaToTargetParent(
+        Quaternion gDQ,
+        string srcPoseBoneName,
+        NodeBuilder targetNode,
+        PoseAssetData? poseAsset)
+    {
+        if (poseAsset is null || !poseAsset.ParentWorldRestGltfByBone.TryGetValue(srcPoseBoneName, out var srcParentWorld))
+            return gDQ;
+        var tgtParentWorld = targetNode.Parent is not null
+            ? GetNodeWorldRotation(targetNode.Parent)
+            : Quaternion.Identity;
+        var qAlignParent = Quaternion.Normalize(Quaternion.Inverse(tgtParentWorld) * srcParentWorld);
+        var qAlignParentInv = Quaternion.Inverse(qAlignParent);
+        return Quaternion.Normalize(qAlignParent * gDQ * qAlignParentInv);
+    }
+
+    private static readonly Dictionary<string, string[]> PoseCurveAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["look_left_pose"] = ["L_eye_look_left_pose", "R_eye_look_left_pose"],
+        ["look_right_pose"] = ["L_eye_look_right_pose", "R_eye_look_right_pose"],
+        ["look_up_pose"] = ["L_eye_look_up_pose", "R_eye_look_up_pose"],
+        ["look_down_pose"] = ["L_eye_look_down_pose", "R_eye_look_down_pose"],
+        ["l_brow_down_pose"] = ["L_brow_In_Dn_pose", "L_brow_Ot_Dn_pose"],
+        ["r_brow_down_pose"] = ["R_brow_In_Dn_pose", "R_brow_Ot_Dn_pose"],
+        ["l_brow_up_pose"] = ["L_brow_In_Up_pose", "L_brow_Ot_Up_pose"],
+        ["r_brow_up_pose"] = ["R_brow_In_Up_pose", "R_brow_Ot_Up_pose"],
+        ["l_squint_inner_pose"] = ["L_lower_lid_up_pose"],
+        ["r_squint_inner_pose"] = ["R_lower_lid_up_pose"],
+        // UE5 MetaHuman / Char2026 CTRL_expressions_* -> Fortnite UPoseAsset bridge!
+        ["ctrl_expressions_eyeblinkl"] = ["L_blink_pose"],
+        ["ctrl_expressions_eyeblinkr"] = ["R_blink_pose"],
+        ["ctrl_expressions_eyewidenl"] = ["L_wide_pose"],
+        ["ctrl_expressions_eyewidenr"] = ["R_wide_pose"],
+        ["ctrl_expressions_eyesquintinnerl"] = ["L_squint_inner_pose"],
+        ["ctrl_expressions_eyesquintinnerr"] = ["R_squint_inner_pose"],
+        ["ctrl_expressions_eyelookleftl"] = ["look_left_pose", "L_eye_look_left_pose"],
+        ["ctrl_expressions_eyelookleftr"] = ["R_eye_look_left_pose"],
+        ["ctrl_expressions_eyelookrightl"] = ["look_right_pose", "L_eye_look_right_pose"],
+        ["ctrl_expressions_eyelookrightr"] = ["R_eye_look_right_pose"],
+        ["ctrl_expressions_eyelookupl"] = ["look_up_pose", "L_eye_look_up_pose"],
+        ["ctrl_expressions_eyelookupr"] = ["R_eye_look_up_pose"],
+        ["ctrl_expressions_eyelookdownl"] = ["look_down_pose", "L_eye_look_down_pose"],
+        ["ctrl_expressions_eyelookdownr"] = ["R_eye_look_down_pose"],
+        ["ctrl_expressions_browraiseinl"] = ["L_brow_up_pose", "L_brow_In_Up_pose"],
+        ["ctrl_expressions_browraiseinr"] = ["R_brow_up_pose", "R_brow_In_Up_pose"],
+        ["ctrl_expressions_browraiseouterl"] = ["L_brow_Ot_Up_pose"],
+        ["ctrl_expressions_browraiseouterr"] = ["R_brow_Ot_Up_pose"],
+        ["ctrl_expressions_browdownl"] = ["L_brow_down_pose", "L_brow_In_Dn_pose"],
+        ["ctrl_expressions_browdownr"] = ["R_brow_down_pose", "R_brow_In_Dn_pose"],
+        ["ctrl_expressions_browlaterall"] = ["L_brow_squeeze_in_pose"],
+        ["ctrl_expressions_browlateralr"] = ["R_brow_squeeze_in_pose"],
+        ["ctrl_expressions_mouthcornerpulll"] = ["L_smile_pose"],
+        ["ctrl_expressions_mouthcornerpullr"] = ["R_smile_pose"],
+        ["ctrl_expressions_mouthsharpcornerpulll"] = ["L_smile_pose"],
+        ["ctrl_expressions_mouthsharpcornerpullr"] = ["R_smile_pose"],
+        ["ctrl_expressions_mouthcornerdepressl"] = ["L_frown_pose"],
+        ["ctrl_expressions_mouthcornerdepressr"] = ["R_frown_pose"],
+        ["ctrl_expressions_jawopen"] = ["jaw_open_pose"],
+        ["ctrl_expressions_jawleft"] = ["jaw_left_pose"],
+        ["ctrl_expressions_jawright"] = ["jaw_right_pose"],
+        ["ctrl_expressions_eyecheekraisel"] = ["L_cheek_up_pose"],
+        ["ctrl_expressions_eyecheekraiser"] = ["R_cheek_up_pose"],
+        ["ctrl_expressions_mouthupperlipraisel"] = ["L_upper_lip_raiser_pose"],
+        ["ctrl_expressions_mouthupperlipraiser"] = ["R_upper_lip_raiser_pose"],
+        ["ctrl_expressions_mouthlowerlipdepressl"] = ["L_lower_lip_down_pose"],
+        ["ctrl_expressions_mouthlowerlipdepressr"] = ["R_lower_lip_down_pose"],
+    };
+
+    private static readonly Dictionary<string, string[]> SkinFacialBoneAliases = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["c_jaw"] = ["FACIAL_C_Jaw", "jaw"],
+        ["jaw"] = ["FACIAL_C_Jaw", "C_jaw"],
+        ["l_eye"] = ["FACIAL_L_Eye", "l_eyeball"],
+        ["r_eye"] = ["FACIAL_R_Eye", "r_eyeball"],
+        ["l_eyeball"] = ["L_eye", "FACIAL_L_Eye"],
+        ["r_eyeball"] = ["R_eye", "FACIAL_R_Eye"],
+        ["l_eye_lid_upper_mid"] = ["L_lid_upper_mid", "FACIAL_L_EyelidUpperA"],
+        ["r_eye_lid_upper_mid"] = ["R_lid_upper_mid", "FACIAL_R_EyelidUpperA"],
+        ["l_lid_upper_mid"] = ["L_eye_lid_upper_mid", "FACIAL_L_EyelidUpperA"],
+        ["r_lid_upper_mid"] = ["R_eye_lid_upper_mid", "FACIAL_R_EyelidUpperA"],
+        ["l_eye_lid_lower_mid"] = ["L_lid_lower_mid", "FACIAL_L_EyelidLowerA"],
+        ["r_eye_lid_lower_mid"] = ["R_lid_lower_mid", "FACIAL_R_EyelidLowerA"],
+        ["l_lid_lower_mid"] = ["L_eye_lid_lower_mid", "FACIAL_L_EyelidLowerA"],
+        ["r_lid_lower_mid"] = ["R_eye_lid_lower_mid", "FACIAL_R_EyelidLowerA"],
+        ["l_lip_corner"] = ["FACIAL_L_LipCorner"],
+        ["r_lip_corner"] = ["FACIAL_R_LipCorner"],
+        ["c_lip_upper_mid"] = ["FACIAL_C_MouthUpper"],
+        ["c_lip_lower_mid"] = ["FACIAL_C_MouthLower", "FACIAL_C_LowerLipRotation"],
+        ["l_lip_upper_outer"] = ["FACIAL_L_LipUpperOuter"],
+        ["r_lip_upper_outer"] = ["FACIAL_R_LipUpperOuter"],
+        ["l_lip_lower_outer"] = ["FACIAL_L_LipLowerOuter"],
+        ["r_lip_lower_outer"] = ["FACIAL_R_LipLowerOuter"],
+        ["l_brow_mid"] = ["FACIAL_L_ForeheadMid", "FACIAL_L_ForeheadIn"],
+        ["r_brow_mid"] = ["FACIAL_R_ForeheadMid", "FACIAL_R_ForeheadIn"],
+        ["l_brow_outer"] = ["FACIAL_L_ForeheadOut"],
+        ["r_brow_outer"] = ["FACIAL_R_ForeheadOut"],
+        ["c_brow_mid"] = ["FACIAL_C_Forehead"],
+        ["l_cheek_inner"] = ["FACIAL_L_CheekInner"],
+        ["r_cheek_inner"] = ["FACIAL_R_CheekInner"],
+    };
+
+    private static bool IsNonFacialBodyBoneForPoseAsset(string boneName)
+    {
+        var l = boneName.Trim().ToLowerInvariant();
+        return l is "root" or "pelvis" or "hips" or "attach" or "faceattach" or "face_attach"
+            or "spine_01" or "spine_02" or "spine_03" or "spine_04" or "spine_05"
+            or "neck_01" or "neck_02" or "head"
+            or "clavicle_l" or "clavicle_r" or "upperarm_l" or "upperarm_r"
+            or "lowerarm_l" or "lowerarm_r" or "hand_l" or "hand_r"
+            or "thigh_l" or "thigh_r" or "calf_l" or "calf_r" or "foot_l" or "foot_r"
+            || l.StartsWith("ik_") || l.StartsWith("vb ") || l.StartsWith("weapon")
+            || l.StartsWith("attach_emote");
+    }
+
+    private static bool IsCompanionFacialOrPropBone(string boneName)
+    {
+        var l = boneName.Trim().ToLowerInvariant();
+        if (string.IsNullOrEmpty(l)) return false;
+        if (IsFacialBoneName(boneName)) return true;
+        return l.Contains("jaw") || l.Contains("lip") || l.Contains("brow")
+            || l.Contains("lid") || l.Contains("eye") || l.Contains("cheek")
+            || l.Contains("nose") || l.Contains("nostril") || l.Contains("mouth")
+            || l.Contains("tongue") || l.Contains("teeth") || l.Contains("chin")
+            || l.Contains("muzzle") || l.Contains("snout") || l.Contains("whisker")
+            || l.Contains("beard") || l.Contains("ear_") || l.StartsWith("ear")
+            || l.StartsWith("hat") || l.StartsWith("feather")
+            || l.StartsWith("attach_emote");
+    }
+
+    private static PoseAssetData? LoadConvertedPoseAsset(CUE4Parse.UE4.Objects.Engine.Animation.UPoseAsset? poseAsset)
+    {
+        if (poseAsset is null) return null;
+        try
+        {
+            if (!CUE4Parse_Conversion.PoseAsset.PoseAssetConverter.TryConvert(poseAsset, out var conv))
+                return null;
+            var data = new PoseAssetData();
+            try
+            {
+                if (poseAsset.Skeleton is not null && poseAsset.Skeleton.TryLoad<USkeleton>(out var pSkel) && pSkel is not null)
+                {
+                    var bInfos = pSkel.ReferenceSkeleton.FinalRefBoneInfo;
+                    var bPoses = pSkel.ReferenceSkeleton.FinalRefBonePose;
+                    int cnt = Math.Min(bInfos.Length, bPoses.Length);
+                    var worldRots = new Quaternion[cnt];
+                    for (int i = 0; i < cnt; i++)
+                    {
+                        var lr = ToGltfQuaternion(bPoses[i].Rotation);
+                        int pi = bInfos[i].ParentIndex;
+                        var parentWorld = (pi >= 0 && pi < i) ? worldRots[pi] : Quaternion.Identity;
+                        worldRots[i] = Quaternion.Normalize(parentWorld * lr);
+                        data.ParentWorldRestGltfByBone[bInfos[i].Name.Text] = parentWorld;
+                    }
+                }
+            }
+            catch { }
+            foreach (var pose in conv.Poses)
+            {
+                if (string.IsNullOrWhiteSpace(pose.PoseName) || pose.Keys.Count == 0) continue;
+                var list = new List<PoseAssetBoneDelta>();
+                foreach (var k in pose.Keys)
+                {
+                    if (IsNonFacialBodyBoneForPoseAsset(k.BoneName)) continue;
+                    var q = k.Rotation;
+                    q.Normalize();
+                    if (q.W < 0f) q = new FQuat(-q.X, -q.Y, -q.Z, -q.W);
+                    if (k.Location.Size() < 1e-4f && MathF.Abs(1f - q.W) < 1e-5f) continue;
+                    list.Add(new PoseAssetBoneDelta(k.BoneName, k.Location, q));
+                }
+                if (list.Count > 0)
+                {
+                    data.PosesByName[pose.PoseName] = list;
+                }
+            }
+            return data.PosesByName.Count > 0 ? data : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static Dictionary<string, List<(float Time, float Value)>> ExtractSequenceFloatCurves(
+        UAnimationAsset? animAsset,
+        out float totalDuration)
+    {
+        var result = new Dictionary<string, List<(float Time, float Value)>>(StringComparer.OrdinalIgnoreCase);
+        float maxDur = 0f;
+        totalDuration = 0f;
+        if (animAsset is null) return result;
+
+        void AddFromSeq(UAnimSequence seq, float timeOffset, float maxLocalDur)
+        {
+            float len = seq.SequenceLength > 0.01f ? seq.SequenceLength : (seq.NumFrames / 30f);
+            float effectiveLen = maxLocalDur > 0.01f ? MathF.Min(len, maxLocalDur) : len;
+            maxDur = MathF.Max(maxDur, timeOffset + effectiveLen);
+
+            var curves = seq.CompressedCurveData?.FloatCurves;
+            if (curves is null || curves.Length == 0) return;
+
+            foreach (var fc in curves)
+            {
+                var name = fc.CurveName.Text;
+                if (string.IsNullOrWhiteSpace(name)) continue;
+                var keys = fc.FloatCurve?.Keys;
+                if (keys is null || keys.Length == 0) continue;
+
+                if (!result.TryGetValue(name, out var list))
+                {
+                    list = new List<(float Time, float Value)>(keys.Length);
+                    result[name] = list;
+                }
+                foreach (var k in keys)
+                {
+                    if (maxLocalDur > 0.01f && k.Time > maxLocalDur + 0.02f) break;
+                    float t = timeOffset + MathF.Max(0f, k.Time);
+                    if (float.IsFinite(t) && float.IsFinite(k.Value))
+                    {
+                        if (list.Count == 0 || t > list[^1].Time + 0.0005f)
+                            list.Add((t, k.Value));
+                    }
+                }
+            }
+        }
+
+        if (animAsset is UAnimSequence directSeq)
+        {
+            AddFromSeq(directSeq, 0f, 0f);
+        }
+        else if (animAsset is UAnimMontage montage)
+        {
+            // Collect from main fullbody/default slot first, plus any Facial/Face slot
+            foreach (var slotTrack in montage.SlotAnimTracks)
+            {
+                float cursor = 0f;
+                foreach (var seg in slotTrack.AnimTrack.AnimSegments)
+                {
+                    if (!seg.AnimReference.TryLoad<UAnimSequence>(out var s) || s is null) continue;
+                    float segStart = seg.StartPos > cursor ? seg.StartPos : cursor;
+                    float segLen = seg.AnimEndTime > 0.01f ? seg.AnimEndTime : s.SequenceLength;
+                    AddFromSeq(s, segStart, segLen);
+                    cursor = segStart + segLen;
+                }
+            }
+        }
+        else if (animAsset is UAnimComposite comp)
+        {
+            float cursor = 0f;
+            foreach (var seg in comp.AnimationTrack.AnimSegments)
+            {
+                if (!seg.AnimReference.TryLoad<UAnimSequence>(out var s) || s is null) continue;
+                float segStart = seg.StartPos > cursor ? seg.StartPos : cursor;
+                float segLen = seg.AnimEndTime > 0.01f ? seg.AnimEndTime : s.SequenceLength;
+                AddFromSeq(s, segStart, segLen);
+                cursor = segStart + segLen;
+            }
+        }
+
+        totalDuration = maxDur;
+        return result;
+    }
+
+    private static float SampleFloatCurve(List<(float Time, float Value)> keys, float tSec, float loopDuration = 0f)
+    {
+        if (keys.Count == 0) return 0f;
+        if (keys.Count == 1) return keys[0].Value;
+        float t = tSec;
+        if (loopDuration > 0.05f && t > loopDuration)
+            t = t % loopDuration;
+        if (t <= keys[0].Time) return keys[0].Value;
+        if (t >= keys[^1].Time) return keys[^1].Value;
+
+        int lo = 0, hi = keys.Count - 1;
+        while (lo + 1 < hi)
+        {
+            int mid = (lo + hi) >> 1;
+            if (keys[mid].Time <= t) lo = mid;
+            else hi = mid;
+        }
+        float dt = keys[hi].Time - keys[lo].Time;
+        if (dt <= 1e-6f) return keys[lo].Value;
+        float alpha = (t - keys[lo].Time) / dt;
+        return keys[lo].Value + (keys[hi].Value - keys[lo].Value) * alpha;
+    }
+
+    private static FQuat ScaleAdditiveQuat(FQuat deltaQ, float weight)
+    {
+        float w = Math.Clamp(weight, -1.25f, 1.25f);
+        if (MathF.Abs(w) < 1e-4f) return FQuat.Identity;
+        var q = deltaQ;
+        q.Normalize();
+        if (q.W < 0f) q = new FQuat(-q.X, -q.Y, -q.Z, -q.W);
+        if (w < 0f)
+        {
+            q = new FQuat(-q.X, -q.Y, -q.Z, q.W);
+            w = -w;
+        }
+        float clampedW = Math.Clamp(q.W, -1f, 1f);
+        float halfAngle = MathF.Acos(clampedW);
+        if (halfAngle < 1e-5f) return FQuat.Identity;
+        float sinHalf = MathF.Sin(halfAngle);
+        if (sinHalf < 1e-5f) return FQuat.Identity;
+        float scaledHalf = Math.Clamp(halfAngle * w, 0f, MathF.PI * 0.45f);
+        float s = MathF.Sin(scaledHalf) / sinHalf;
+        var outQ = new FQuat(q.X * s, q.Y * s, q.Z * s, MathF.Cos(scaledHalf));
+        outQ.Normalize();
+        return outQ;
+    }
+
+    private static Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)> EvaluatePoseAssetAtTime(
+        PoseAssetData poseAsset,
+        Dictionary<string, List<(float Time, float Value)>> curves,
+        float tSec,
+        float curveLoopDuration = 0f)
+    {
+        var acc = new Dictionary<string, (FQuat Rot, FVector Pos)>(StringComparer.OrdinalIgnoreCase);
+
+        void ApplyPose(List<PoseAssetBoneDelta> deltas, float weight)
+        {
+            foreach (var d in deltas)
+            {
+                var stepQ = ScaleAdditiveQuat(d.Rotation, weight);
+                var stepP = d.Location * weight;
+                if (acc.TryGetValue(d.BoneName, out var cur))
+                {
+                    var nextQ = stepQ * cur.Rot;
+                    nextQ.Normalize();
+                    acc[d.BoneName] = (nextQ, cur.Pos + stepP);
+                }
+                else
+                {
+                    acc[d.BoneName] = (stepQ, stepP);
+                }
+            }
+        }
+
+        foreach (var kv in curves)
+        {
+            var cName = kv.Key;
+            if (cName.Equals("bypass_poseasset", StringComparison.OrdinalIgnoreCase)
+                || cName.Equals("isemote", StringComparison.OrdinalIgnoreCase)
+                || cName.Equals("mask_geo", StringComparison.OrdinalIgnoreCase)
+                || cName.Contains("backpack", StringComparison.OrdinalIgnoreCase)
+                || cName.Contains("pupil", StringComparison.OrdinalIgnoreCase)
+                || cName.Contains("disablecloak", StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            float w = SampleFloatCurve(kv.Value, tSec, curveLoopDuration);
+            if (MathF.Abs(w) < 0.003f) continue;
+
+            if (poseAsset.PosesByName.TryGetValue(cName, out var exactDeltas))
+            {
+                ApplyPose(exactDeltas, w);
+            }
+            else if (PoseCurveAliases.TryGetValue(cName, out var aliases))
+            {
+                foreach (var al in aliases)
+                {
+                    if (poseAsset.PosesByName.TryGetValue(al, out var alDeltas))
+                        ApplyPose(alDeltas, w);
+                }
+            }
+        }
+
+        return acc;
+    }
+
+    private static PoseAssetData? ResolveCompanionPoseAsset(
+        DefaultFileProvider provider,
+        UObject companionObj,
+        List<ResolvedMeshPart> parts)
+    {
+        var folders = new List<string>();
+        foreach (var part in parts)
+        {
+            if (part.SkeletalMesh is null) continue;
+            var p = NormalizeAssetObjectPath(part.SkeletalMesh.GetPathName());
+            int slash = p.LastIndexOf('/');
+            if (slash > 0) folders.Add(p[..slash]);
+            if (slash > 0)
+            {
+                int parentSlash = p.LastIndexOf('/', slash - 1);
+                if (parentSlash > 0) folders.Add(p[..parentSlash]);
+            }
+        }
+        var stem = ExtractCosmeticStem(companionObj.Name);
+        var stemLower = stem.ToLowerInvariant();
+
+        var candidates = new List<(string PkgPath, int Score)>();
+        foreach (var key in provider.Files.Keys)
+        {
+            if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+            if (!key.Contains("PoseAsset", StringComparison.OrdinalIgnoreCase)) continue;
+            var norm = key.Replace('\\', '/');
+            var lower = norm.ToLowerInvariant();
+            if (!lower.Contains("cosmeticcompanions/content/")) continue;
+
+            int score = -1;
+            foreach (var fld in folders)
+            {
+                var fldNorm = fld.TrimStart('/').Replace("CosmeticCompanions/", "CosmeticCompanions/Content/", StringComparison.OrdinalIgnoreCase);
+                if (lower.Contains(fldNorm.ToLowerInvariant()))
+                {
+                    score = Math.Max(score, 200);
+                }
+            }
+            if (score < 0 && !string.IsNullOrEmpty(stemLower) && (lower.Contains("/" + stemLower + "/") || Path.GetFileNameWithoutExtension(lower).Contains(stemLower)))
+            {
+                score = 150;
+            }
+            if (score > 0)
+            {
+                if (lower.Contains("face_poseasset") || lower.Contains("biped_poseasset") || lower.Contains("quadruped_poseasset"))
+                    score += 20;
+                candidates.Add((norm[..^7], score));
+            }
+        }
+
+        foreach (var (pkgPath, _) in candidates.OrderByDescending(c => c.Score).Take(4))
+        {
+            if (provider.TryLoadPackageObject(pkgPath, out var obj) && obj is CUE4Parse.UE4.Objects.Engine.Animation.UPoseAsset pa)
+            {
+                var loaded = LoadConvertedPoseAsset(pa);
+                if (loaded is not null) return loaded;
+            }
+        }
+        return null;
+    }
+
+    private static PoseAssetData? ResolveDefaultBaseHeadPoseAsset(DefaultFileProvider provider, bool isFemale)
+    {
+        string[] paths = isFemale
+            ? [
+                "FortniteGame/Content/Characters/Player/Female/Medium/Heads/F_MED_CAU_Jane_Head_01/Meshes/F_MED_CAU_Jane_Head_01_PoseAsset",
+                "FortniteGame/Plugins/GameFeatures/BRCosmetics/Content/Characters/Player/Female/Medium/Heads/F_MED_IND_Valor_Head_01/Meshes/F_MED_IND_Valor_Head_01_PoseAsset",
+                "FortniteGame/Plugins/GameFeatures/BRCosmetics/Content/Characters/Player/Male/Medium/Heads/M_MED_ASN_Stealth/Meshes/M_MED_ASN_Stealth_Head_01_PoseAsset"
+            ]
+            : [
+                "FortniteGame/Plugins/GameFeatures/BRCosmetics/Content/Characters/Player/Male/Medium/Heads/M_MED_ASN_Stealth/Meshes/M_MED_ASN_Stealth_Head_01_PoseAsset",
+                "FortniteGame/Content/Characters/Player/Female/Medium/Heads/F_MED_CAU_Jane_Head_01/Meshes/F_MED_CAU_Jane_Head_01_PoseAsset"
+            ];
+
+        foreach (var p in paths)
+        {
+            if (provider.TryLoadPackageObject(p, out var obj) && obj is CUE4Parse.UE4.Objects.Engine.Animation.UPoseAsset pa)
+            {
+                var loaded = LoadConvertedPoseAsset(pa);
+                if (loaded is not null) return loaded;
+            }
+        }
+        return null;
+    }
+
+    private static bool DetectSkinIsFemale(UObject skinObj)
+    {
+        foreach (var p in skinObj.Properties)
+        {
+            var pName = p.Name.Text ?? "";
+            var valStr = p.Tag?.GenericValue?.ToString() ?? "";
+            if (pName.Equals("Gender", StringComparison.OrdinalIgnoreCase)
+                && valStr.Contains("Female", StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+        return skinObj.Name.Contains("_F_", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static PoseAssetData? ResolveSkinHeadPoseAsset(
+        DefaultFileProvider provider,
+        UObject skinObj,
+        List<ResolvedMeshPart> parts)
+    {
+        // 1. Check sibling *PoseAsset* right inside the Skin's Head mesh folder (e.g. F_MED_DryerPawn_Head_PoseAsset, M_MED_ToteYurt_Head_PoseAsset)
+        var headFolders = new List<string>();
+        foreach (var part in parts)
+        {
+            if (part.SkeletalMesh is null) continue;
+            var p = NormalizeAssetObjectPath(part.SkeletalMesh.GetPathName());
+            bool looksHead = part.PartType.Equals("head", StringComparison.OrdinalIgnoreCase)
+                || p.Contains("/Heads/", StringComparison.OrdinalIgnoreCase)
+                || part.Name.Contains("_Head", StringComparison.OrdinalIgnoreCase);
+            if (!looksHead) continue;
+            int slash = p.LastIndexOf('/');
+            if (slash > 0) headFolders.Add(p[..slash]);
+        }
+
+        if (headFolders.Count > 0)
+        {
+            var candidates = new List<(string PkgPath, int Score)>();
+            foreach (var key in provider.Files.Keys)
+            {
+                if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                if (!key.Contains("PoseAsset", StringComparison.OrdinalIgnoreCase)) continue;
+                var norm = key.Replace('\\', '/');
+                var lower = norm.ToLowerInvariant();
+                foreach (var hf in headFolders)
+                {
+                    var seg = hf.TrimStart('/');
+                    if (seg.StartsWith("BRCosmetics/", StringComparison.OrdinalIgnoreCase))
+                        seg = "BRCosmetics/Content/" + seg["BRCosmetics/".Length..];
+                    else if (seg.StartsWith("Game/", StringComparison.OrdinalIgnoreCase))
+                        seg = "FortniteGame/Content/" + seg["Game/".Length..];
+                    if (lower.Contains(seg.ToLowerInvariant()))
+                    {
+                        int sc = 100;
+                        if (lower.Contains("nojaw") || lower.Contains("mutejaw") || lower.Contains("masked")) sc -= 20;
+                        candidates.Add((norm[..^7], sc));
+                        break;
+                    }
+                }
+            }
+            foreach (var (pkgPath, _) in candidates.OrderByDescending(c => c.Score).Take(3))
+            {
+                if (provider.TryLoadPackageObject(pkgPath, out var obj) && obj is CUE4Parse.UE4.Objects.Engine.Animation.UPoseAsset pa)
+                {
+                    var loaded = LoadConvertedPoseAsset(pa);
+                    if (loaded is not null) return loaded;
+                }
+            }
+        }
+
+        // 2. Fallback to universal Fortnite Female / Male Base Head PoseAsset
+        return ResolveDefaultBaseHeadPoseAsset(provider, DetectSkinIsFemale(skinObj));
+    }
+
+    private static UAnimationAsset? ResolveDefaultFacialIdleAsset(DefaultFileProvider provider)
+    {
+        foreach (var path in new[]
+        {
+            "FortniteGame/Content/Animation/Game/MainPlayer/Facial/DefaultFaceIdle_Frontend_Add",
+            "FortniteGame/Plugins/GameFeatures/BRCosmetics/Content/Animation/Game/MainPlayer/Facial/Default_Facial_Idle_Serious"
+        })
+        {
+            if (provider.TryLoadPackageObject(path, out var obj) && obj is UAnimationAsset anim)
+                return anim;
+        }
+        return null;
+    }
+
+    private static UAnimationAsset? ResolveSkinFacialIdleSequence(
+        DefaultFileProvider provider,
+        UObject skinObj,
+        List<ResolvedMeshPart> parts)
+    {
+        // 1. Check for per-skin custom FaceIdle sibling inside the Head folder (e.g. M_MED_ToteYurt_FaceIdle_Legacy)
+        foreach (var part in parts)
+        {
+            if (part.SkeletalMesh is null) continue;
+            var p = NormalizeAssetObjectPath(part.SkeletalMesh.GetPathName());
+            if (!part.PartType.Equals("head", StringComparison.OrdinalIgnoreCase) && !p.Contains("/Heads/", StringComparison.OrdinalIgnoreCase))
+                continue;
+            int slash = p.LastIndexOf('/');
+            if (slash <= 0) continue;
+            var seg = p[..slash].TrimStart('/');
+            if (seg.StartsWith("BRCosmetics/", StringComparison.OrdinalIgnoreCase))
+                seg = "BRCosmetics/Content/" + seg["BRCosmetics/".Length..];
+            else if (seg.StartsWith("Game/", StringComparison.OrdinalIgnoreCase))
+                seg = "FortniteGame/Content/" + seg["Game/".Length..];
+            var segLower = seg.ToLowerInvariant();
+
+            foreach (var key in provider.Files.Keys)
+            {
+                if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var norm = key.Replace('\\', '/');
+                var lower = norm.ToLowerInvariant();
+                if (!lower.Contains(segLower)) continue;
+                if (lower.Contains("face_idle") || lower.Contains("faceidle") || lower.Contains("facial_idle"))
+                {
+                    if (provider.TryLoadPackageObject(norm[..^7], out var obj) && obj is UAnimationAsset customFaceIdle)
+                        return customFaceIdle;
+                }
+            }
+        }
+
+        // 2. Official Fortnite Lobby Facial Idle (natural blinking + gentle smile + subtle eye darts!)
+        return ResolveDefaultFacialIdleAsset(provider);
+    }
+
+    /// <summary>
+    /// Discovers additional genuine Fortnite animations for a Sidekick/Companion beyond LobbyIdle and CompanionEmote:
+    /// Interact (HiFive / Pet), ReactHappy (Dance / Celebrate), and ActionExtra (Sleep / Eat / Kick / Sit).
+    /// </summary>
+    private static List<(string ClipName, UAnimationAsset Anim)> ResolveCompanionExtraAnimations(
+        DefaultFileProvider provider,
+        UObject companionObj,
+        UAnimationAsset? primaryIdle,
+        UAnimationAsset? primaryEmote)
+    {
+        var extras = new List<(string ClipName, UAnimationAsset Anim)>();
+        var usedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (primaryIdle is not null) usedPaths.Add(primaryIdle.GetPathName());
+        if (primaryEmote is not null) usedPaths.Add(primaryEmote.GetPathName());
+
+        var stem = ExtractCosmeticStem(companionObj.Name);
+        var stemLower = stem.ToLowerInvariant();
+        string? baseFolderPrefix = null;
+        if (primaryIdle is not null)
+        {
+            var p = NormalizeAssetObjectPath(primaryIdle.GetPathName());
+            int aIdx = p.IndexOf("/Animation/", StringComparison.OrdinalIgnoreCase);
+            if (aIdx > 0) baseFolderPrefix = p[..aIdx].ToLowerInvariant().Replace("/cosmeticcompanions/", "cosmeticcompanions/content/");
+        }
+
+        UAnimationAsset? interactAnim = null;
+        int interactScore = -1;
+        UAnimationAsset? happyAnim = null;
+        int happyScore = -1;
+        UAnimationAsset? actionAnim = null;
+        int actionScore = -1;
+
+        static bool IsBadExtra(string lower)
+        {
+            return lower.Contains("playersync") || lower.Contains("_cmm") || lower.Contains("_cmf")
+                || lower.Contains("minifig") || lower.Contains("juno") || lower.Contains("_prop")
+                || lower.Contains("blendspace") || lower.Contains("bs_") || lower.Contains("_pose")
+                || lower.Contains("loco_") || lower.Contains("walk") || lower.Contains("run")
+                || lower.Contains("sprint") || lower.Contains("swim") || lower.Contains("glide")
+                || lower.Contains("fall") || lower.Contains("land") || lower.Contains("jump")
+                || lower.Contains("turn") || lower.Contains("_trans_") || lower.Contains("_out.");
+        }
+
+        void ConsiderExtra(UAnimationAsset? anim, int bonus = 0)
+        {
+            if (anim is null) return;
+            if (anim is not UAnimSequence && anim is not UAnimMontage) return;
+            if (usedPaths.Contains(anim.GetPathName())) return;
+            if (anim is UAnimSequence uSeq && uSeq.AdditiveAnimType != EAdditiveAnimationType.AAT_None) return;
+
+            var nameLower = anim.Name.ToLowerInvariant();
+            var pathLower = anim.GetPathName().ToLowerInvariant();
+            if (IsBadExtra(nameLower) || IsBadExtra(pathLower)) return;
+            if (nameLower.Contains("_add") || nameLower.Contains("additive")) return;
+            if (nameLower.Contains("gadget") || nameLower.Contains("ball") || nameLower.Contains("toy")) return;
+
+            // Skip tiny prop-only helper sequences (< 24 bone tracks) OR human/player mannequin montages
+            // so Interact/React are ALWAYS full-body pet animations matching the companion's skeleton!
+            try
+            {
+                static bool IsIncompatibleCompanionSkeleton(UAnimationAsset a)
+                {
+                    var skName = (a.Skeleton?.Name ?? "").ToLowerInvariant();
+                    if (skName.Contains("fortnite_base") || skName.Contains("mannequin")
+                        || skName.Contains("metahuman") || skName.Contains("player_skel"))
+                        return true;
+                    return false;
+                }
+                if (IsIncompatibleCompanionSkeleton(anim)) return;
+                if (anim is UAnimSequence checkSeq)
+                {
+                    if (checkSeq.CompressedTrackToSkeletonMapTable.Length is > 0 and < 24)
+                        return;
+                }
+                else if (anim is UAnimMontage checkMont)
+                {
+                    int maxTracks = 0;
+                    foreach (var st in checkMont.SlotAnimTracks)
+                    {
+                        foreach (var sg in st.AnimTrack.AnimSegments)
+                        {
+                            if (sg.AnimReference.TryLoad<UAnimSequence>(out var innerSeq) && innerSeq is not null)
+                            {
+                                if (IsIncompatibleCompanionSkeleton(innerSeq)) return;
+                                int trk = innerSeq.CompressedTrackToSkeletonMapTable.Length;
+                                if (trk > maxTracks) maxTracks = trk;
+                            }
+                        }
+                    }
+                    if (maxTracks > 0 && maxTracks < 24) return;
+                }
+            }
+            catch { }
+
+            int ownBonus = (!string.IsNullOrEmpty(stemLower) && (nameLower.Contains(stemLower) || pathLower.Contains("/" + stemLower + "/"))) ? 80 : 0;
+
+            if (nameLower.Contains("interact") || nameLower.Contains("hifive") || nameLower.Contains("pet_"))
+            {
+                int sc = 100 + ownBonus + bonus + (anim is UAnimSequence ? 10 : 0);
+                if (sc > interactScore) { interactScore = sc; interactAnim = anim; }
+            }
+            else if (nameLower.Contains("nondance") || nameLower.Contains("react_happy") || nameLower.Contains("excited")
+                || nameLower.Contains("celebrate") || nameLower.Contains("happy") || nameLower.Contains("dance") || nameLower.Contains("cheer"))
+            {
+                int sc = 90 + ownBonus + bonus + (nameLower.Contains("_lp") ? 15 : 0) + (anim is UAnimSequence ? 10 : 0);
+                if (sc > happyScore) { happyScore = sc; happyAnim = anim; }
+            }
+            else if (nameLower.Contains("sleep") || nameLower.Contains("eat") || nameLower.Contains("sit")
+                || nameLower.Contains("curious") || nameLower.Contains("bored") || nameLower.Contains("action")
+                || nameLower.Contains("antic") || nameLower.Contains("fidget") || nameLower.Contains("react"))
+            {
+                int sc = 80 + ownBonus + bonus + (anim is UAnimSequence ? 10 : 0);
+                if (sc > actionScore) { actionScore = sc; actionAnim = anim; }
+            }
+        }
+
+        // 1. InteractionSceneAsset (CAS_*_Interact)
+        if (TryLoadReferencedObject<UObject>(companionObj, "InteractionSceneAsset", out var interactCas) && interactCas is not null)
+        {
+            void WalkCas(object? v, int d)
+            {
+                if (v is null || d > 10) return;
+                if (v is FSoftObjectPath sp && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+                {
+                    var lp = sp.AssetPathName.Text.ToLowerInvariant();
+                    if (!IsBadExtra(lp) && (lp.Contains("interact") || lp.Contains("anim") || lp.Contains("hifive")))
+                    {
+                        try { if (sp.TryLoad<UAnimationAsset>(out var a) && a is not null) ConsiderExtra(a, 50); } catch { }
+                    }
+                }
+                else if (v is FPackageIndex pi && !pi.IsNull)
+                {
+                    try { if (pi.TryLoad<UAnimationAsset>(out var a) && a is not null) ConsiderExtra(a, 50); } catch { }
+                }
+                else if (v is FStructFallback fb)
+                {
+                    foreach (var pr in fb.Properties)
+                    {
+                        if (pr.Name.Text.Equals("Role", StringComparison.OrdinalIgnoreCase)
+                            && (pr.Tag?.GenericValue?.ToString() ?? "").Contains("player", StringComparison.OrdinalIgnoreCase))
+                            return;
+                    }
+                    foreach (var pr in fb.Properties) WalkCas(pr.Tag?.GenericValue, d + 1);
+                }
+                else if (v is FScriptStruct ss) WalkCas(ss.StructType, d + 1);
+                else if (v is FInstancedStruct ins) WalkCas(ins.NonConstStruct, d + 1);
+                else if (v is UScriptArray arr) { foreach (var e in arr.Properties) WalkCas(e.GenericValue, d + 1); }
+                else if (v is FStructFallback[] arrFb) { foreach (var e in arrFb) WalkCas(e, d + 1); }
+            }
+            foreach (var p in interactCas.Properties) WalkCas(p.Tag?.GenericValue, 0);
+        }
+
+        // 2. Scan pet's own Animation/ folder (+ base animation folder such as FrankenLaze/CreativeCompanion!)
+        var animFiles = new List<(string PkgPath, int Prio)>();
+        foreach (var key in provider.Files.Keys)
+        {
+            if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+            var norm = key.Replace('\\', '/');
+            var lower = norm.ToLowerInvariant();
+            if (!lower.Contains("/animation/")) continue;
+            if (!lower.Contains("cosmeticcompanions/") && !lower.Contains("creativecompanion/")) continue;
+            if (IsBadExtra(lower) || lower.Contains("_add.uasset") || lower.Contains("emote")) continue;
+
+            bool isOwn = !string.IsNullOrEmpty(stemLower) && lower.Contains("/" + stemLower + "/");
+            bool isBase = baseFolderPrefix is not null && lower.Contains(baseFolderPrefix);
+            if (!isOwn && !isBase) continue;
+
+            var fn = Path.GetFileNameWithoutExtension(lower);
+            if (fn.Contains("interact") || fn.Contains("hifive") || fn.Contains("nondance")
+                || fn.Contains("happy") || fn.Contains("excited") || fn.Contains("celebrate")
+                || fn.Contains("sleep") || fn.Contains("eat") || fn.Contains("sit")
+                || fn.Contains("curious") || fn.Contains("action") || fn.Contains("react"))
+            {
+                animFiles.Add((norm[..^7], (isOwn ? 100 : 50) + (fn.EndsWith("_m") || fn.EndsWith("_montage") ? 0 : 15)));
+            }
+        }
+
+        foreach (var (pkgPath, prio) in animFiles.OrderByDescending(x => x.Prio).Take(16))
+        {
+            if (provider.TryLoadPackageObject(pkgPath, out var obj) && obj is UAnimationAsset a)
+                ConsiderExtra(a, prio >= 100 ? 40 : 0);
+        }
+
+        if (interactAnim is not null && usedPaths.Add(interactAnim.GetPathName()))
+            extras.Add(("Interact", interactAnim));
+        if (happyAnim is not null && usedPaths.Add(happyAnim.GetPathName()))
+            extras.Add(("ReactHappy", happyAnim));
+        if (actionAnim is not null && usedPaths.Add(actionAnim.GetPathName()))
+            extras.Add(("ActionExtra", actionAnim));
+
+        return extras;
+    }
+
     /// <summary>
     /// Builds ONE self-contained binary `.glb` merging all skeletal/static parts of a cosmetic
     /// onto a unified skeleton hierarchy with per-part MaterialOverrides, VariantMaterials,
-    /// VariantMaterialParams, and embedded PBR textures.
+    /// VariantMaterialParams, embedded PBR textures, UPoseAsset facial animations, and VFX/eye curves.
     /// </summary>
     private static string? ExportMergedMeshPartsToGlb(
+        DefaultFileProvider provider,
+        UObject rootObj,
         string cosmeticName,
         List<ResolvedMeshPart> parts,
         VariantApplicationState variantState,
@@ -2608,7 +3416,11 @@ public static class Program
         UAnimationAsset? lobbyIdleAnim = null,
         bool isCompanionSkeleton = false,
         UAnimationAsset? companionBasePoseAnim = null,
-        UAnimationAsset? companionTailAnim = null)
+        UAnimationAsset? companionTailAnim = null,
+        UAnimationAsset? companionEmoteAnim = null,
+        PoseAssetData? poseAsset = null,
+        UAnimationAsset? facialIdleAnim = null,
+        List<(string ClipName, UAnimationAsset Anim)>? companionExtraAnims = null)
     {
         var options = new ExportOptions(
             meshFormat: EMeshFormat.Gltf2,
@@ -2632,6 +3444,13 @@ public static class Program
 
         int exportedPartCount = 0;
         var partErrors = new List<string>();
+        string? dilatedEyeMatName = null;
+        byte[]? dilatedEyePngBytes = null;
+        Action<string, byte[]> onDilatedEyeBaked = (matName, pngBytes) =>
+        {
+            dilatedEyeMatName ??= matName;
+            dilatedEyePngBytes ??= pngBytes;
+        };
 
         foreach (var part in parts)
         {
@@ -2749,7 +3568,8 @@ public static class Program
                         session,
                         materialFormat,
                         materialCache,
-                        isSkinned: true
+                        isSkinned: true,
+                        onDilatedEyeBaked: isCompanionSkeleton ? onDilatedEyeBaked : null
                     );
 
                     sceneBuilder.AddSkinnedMesh(meshBuilder, Matrix4x4.Identity, partJoints);
@@ -2796,14 +3616,157 @@ public static class Program
                 : $"no mesh parts could be converted for '{cosmeticName}'";
         }
 
+        // Extract facial idle curves (DefaultFaceIdle_Frontend_Add / per-skin FaceIdle) for LobbyIdle blinking & expression
+        float facialIdleDur = 0f;
+        var facialIdleCurves = facialIdleAnim is not null
+            ? ExtractSequenceFloatCurves(facialIdleAnim, out facialIdleDur)
+            : null;
+
         // Embed genuine Fortnite Lobby Idle animation clip directly on the skin or companion skeleton
         // without altering bind/rest poses (so Studio dance retargeting still sees exact rest transforms).
         if (lobbyIdleAnim is not null && sharedBones.Count > 0)
         {
             if (isCompanionSkeleton)
-                TryEmbedCompanionIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle", companionBasePoseAnim, companionTailAnim);
+                TryEmbedCompanionIdleAnimation(
+                    lobbyIdleAnim,
+                    sharedBones,
+                    "LobbyIdle",
+                    companionBasePoseAnim,
+                    companionTailAnim,
+                    maxDurationSeconds: 12.0f,
+                    poseAsset: poseAsset,
+                    fallbackFaceCurves: facialIdleCurves,
+                    fallbackFaceLoopDur: facialIdleDur,
+                    allowAnimatedAttachBones: false);
             else
-                TryEmbedLobbyIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
+                TryEmbedLobbyIdleAnimation(
+                    lobbyIdleAnim,
+                    sharedBones,
+                    "LobbyIdle",
+                    poseAsset: poseAsset,
+                    fallbackFaceCurves: facialIdleCurves,
+                    fallbackFaceLoopDur: facialIdleDur);
+        }
+
+        // Embed genuine Companion Emote ("Gesto de compañero") + extra animations (Interact, ReactHappy, ActionExtra)
+        // WITH full UPoseAsset facial animations, animated attach_emote_* (e.g. Puss's hat in paws!), VFX, & dilating eyes!
+        var sceneExtras = new JsonObject();
+        if (isCompanionSkeleton && companionEmoteAnim is not null && sharedBones.Count > 0)
+        {
+            bool attachWasAnimated = TryEmbedCompanionIdleAnimation(
+                companionEmoteAnim,
+                sharedBones,
+                "CompanionEmote",
+                companionBasePoseAnim,
+                null,
+                maxDurationSeconds: 20.0f,
+                poseAsset: poseAsset,
+                fallbackFaceCurves: null,
+                fallbackFaceLoopDur: 0f,
+                allowAnimatedAttachBones: true);
+
+            // Collect Companion Emote Niagara VFX + optional sibling Prop_Emote VFX/props!
+            var compVfxMeta = new JsonArray();
+            var compPropsMeta = new JsonArray();
+            float emoteCurveDur = 0f;
+            var emoteCurves = ExtractSequenceFloatCurves(companionEmoteAnim, out emoteCurveDur);
+            ExtractCompanionEmoteVfxAndProps(
+                provider,
+                rootObj,
+                companionEmoteAnim,
+                attachWasAnimated,
+                sharedBones,
+                armatureRoot,
+                sceneBuilder,
+                options,
+                session,
+                materialFormat,
+                materialCache,
+                compPropsMeta,
+                compVfxMeta,
+                MathF.Max(emoteCurveDur, 8.0f));
+
+            if (compVfxMeta.Count > 0 || compPropsMeta.Count > 0)
+            {
+                sceneExtras["companionEmoteMetadata"] = new JsonObject
+                {
+                    ["version"] = 2,
+                    ["duration"] = MathF.Round(MathF.Max(emoteCurveDur, 8.0f), 3),
+                    ["props"] = compPropsMeta,
+                    ["vfx"] = compVfxMeta
+                };
+            }
+
+            // Embed dynamic pupil_size eye-dilation curve + prebaked giant glossy puppy-eye texture (e.g. Puss in Boots!)
+            if (dilatedEyePngBytes is { Length: > 0 } && !string.IsNullOrWhiteSpace(dilatedEyeMatName))
+            {
+                var pupilKv = emoteCurves.FirstOrDefault(kv => kv.Key.Contains("pupil", StringComparison.OrdinalIgnoreCase));
+                if (pupilKv.Value is { Count: > 1 })
+                {
+                    float maxP = pupilKv.Value.Max(k => k.Value);
+                    float minP = pupilKv.Value.Min(k => k.Value);
+                    if (maxP - minP > 0.02f)
+                    {
+                        var keyArr = new JsonArray();
+                        int kStep = Math.Max(1, pupilKv.Value.Count / 40);
+                        for (int ki = 0; ki < pupilKv.Value.Count; ki += kStep)
+                        {
+                            keyArr.Add(new JsonArray(
+                                MathF.Round(pupilKv.Value[ki].Time, 3),
+                                MathF.Round(pupilKv.Value[ki].Value, 4)
+                            ));
+                        }
+                        if (pupilKv.Value.Count > 1)
+                        {
+                            var last = pupilKv.Value[^1];
+                            keyArr.Add(new JsonArray(MathF.Round(last.Time, 3), MathF.Round(last.Value, 4)));
+                        }
+                        sceneExtras["companionEyeAnim"] = new JsonObject
+                        {
+                            ["materialName"] = dilatedEyeMatName,
+                            ["clipName"] = "CompanionEmote",
+                            ["minVal"] = MathF.Round(minP, 4),
+                            ["maxVal"] = MathF.Round(maxP, 4),
+                            ["dilatedPngBase64"] = Convert.ToBase64String(dilatedEyePngBytes),
+                            ["keys"] = keyArr
+                        };
+                    }
+                }
+            }
+        }
+
+        if (isCompanionSkeleton && companionExtraAnims is { Count: > 0 } && sharedBones.Count > 0)
+        {
+            foreach (var (extraClipName, extraAnim) in companionExtraAnims)
+            {
+                TryEmbedCompanionIdleAnimation(
+                    extraAnim,
+                    sharedBones,
+                    extraClipName,
+                    companionBasePoseAnim,
+                    null,
+                    maxDurationSeconds: 12.0f,
+                    poseAsset: poseAsset,
+                    fallbackFaceCurves: null,
+                    fallbackFaceLoopDur: 0f,
+                    allowAnimatedAttachBones: true);
+            }
+        }
+
+        // For Skins (non-companion), embed compact per-skin UPoseAsset facial deltas in scene.extras.skinFacePoses
+        // so Studio dances evaluate EVERY emote's facial curves with 100% exact per-skin head anatomy!
+        if (!isCompanionSkeleton && poseAsset is not null && sharedBones.Count > 0)
+        {
+            var facePosesJson = BuildSkinFacePosesJson(poseAsset, sharedBones);
+            if (facePosesJson is not null)
+            {
+                sceneExtras["skinFacePoses"] = facePosesJson;
+            }
+        }
+
+        if (sceneExtras.Count > 0)
+        {
+            sceneBuilder.Extras = sceneExtras;
         }
 
         var model = sceneBuilder.ToGltf2();
@@ -3065,6 +4028,265 @@ public static class Program
         return bestIdle;
     }
 
+    /// <summary>
+    /// Resolves the genuine Fortnite Companion Emote ("Gesto de compañero") animation for a
+    /// CosmeticCompanionItemDefinition by inspecting:
+    /// 1) FortCosmeticContextualAnimSceneEmoteVariant -> ContextualAnimSceneEmoteOptions -> CAS_*_Emote
+    ///    (honoring any requested Emote variant tag when a companion has multiple emotes, e.g. BDX Droid).
+    /// 2) InteractionSceneAsset (CAS_*_Interact) fallback.
+    /// 3) Direct pak scan inside CosmeticCompanions/Content/Assets/*/<Stem>/Animation/*Emote*.
+    /// Strictly excludes human PlayerSync (*_PlayerSync_CMM / *_CMM / *_CMF), Prop, and Juno/Minifig clips.
+    /// </summary>
+    private static UAnimationAsset? ResolveCompanionEmoteAnimation(
+        DefaultFileProvider provider,
+        UObject companionObj,
+        List<string>? requestedVariantTags = null)
+    {
+        var stem = ExtractCosmeticStem(companionObj.Name);
+        var stemLower = stem.ToLowerInvariant();
+        UAnimationAsset? bestEmote = null;
+        int bestScore = -1;
+
+        static bool IsExcludedCompanionEmotePath(string lower)
+        {
+            return lower.Contains("playersync")
+                || lower.Contains("_cmm") || lower.Contains("_cmf")
+                || lower.Contains("minifig") || lower.Contains("juno")
+                || lower.Contains("_prop_") || lower.EndsWith("_prop")
+                || lower.Contains("prop_emote")
+                || lower.Contains("blendspace") || lower.Contains("bs_")
+                || lower.Contains("_player_") || lower.EndsWith("_player")
+                || lower.Contains("mannequin")
+                || lower.Contains("_face_") || lower.Contains("_facial");
+        }
+
+        void ConsiderEmoteAnim(UAnimationAsset? anim, int bonus = 0)
+        {
+            if (anim is null) return;
+            if (anim is not UAnimSequence && anim is not UAnimMontage) return;
+            var pathLower = anim.GetPathName().ToLowerInvariant();
+            var nameLower = anim.Name.ToLowerInvariant();
+            if (IsExcludedCompanionEmotePath(pathLower) || IsExcludedCompanionEmotePath(nameLower))
+                return;
+            if (nameLower.Contains("_add") || nameLower.Contains("additive"))
+                return;
+
+            int score = bonus;
+            if (!string.IsNullOrEmpty(stemLower) && (nameLower.Contains(stemLower) || pathLower.Contains("/" + stemLower + "/")))
+                score += 100;
+            if (pathLower.Contains("/cosmeticcompanions/"))
+                score += 40;
+            if (nameLower.Contains("emote_fe") || nameLower.EndsWith("_emote_fe"))
+                score += 95;
+            else if (nameLower.Contains("emote_retargeted"))
+                score += 90;
+            else if (nameLower.EndsWith("_emote") || nameLower.EndsWith("_emote_m") || nameLower.EndsWith("_emote_montage"))
+                score += 88;
+            else if (nameLower.Contains("emote"))
+                score += 78;
+            else if (nameLower.Contains("interact"))
+                score += 45;
+            else if (nameLower.Contains("react_happy") || nameLower.Contains("react_excited") || nameLower.Contains("celebrate"))
+                score += 35;
+            else
+                score += 15;
+
+            if (anim is UAnimSequence) score += 6; // Prefer direct sequence when both sequence and montage wrapper exist
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestEmote = anim;
+            }
+        }
+
+        void ScanCasValue(object? val, int depth, int roleBonus)
+        {
+            if (val is null || depth > 14) return;
+
+            if (val is FSoftObjectPath sp && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+            {
+                var lp = sp.AssetPathName.Text.ToLowerInvariant();
+                if (!IsExcludedCompanionEmotePath(lp) && (lp.Contains("anim") || lp.Contains("emote") || lp.Contains("interact") || lp.Contains("cas_") || lp.Contains(stemLower)))
+                {
+                    try
+                    {
+                        if (sp.TryLoad<UAnimationAsset>(out var a) && a is not null)
+                            ConsiderEmoteAnim(a, roleBonus);
+                    }
+                    catch { }
+                }
+            }
+            else if (val is FPackageIndex pkg && !pkg.IsNull)
+            {
+                var lp = (pkg.Name ?? "").ToLowerInvariant();
+                if (!IsExcludedCompanionEmotePath(lp))
+                {
+                    try
+                    {
+                        if (pkg.TryLoad<UAnimationAsset>(out var a) && a is not null)
+                            ConsiderEmoteAnim(a, roleBonus);
+                    }
+                    catch { }
+                }
+            }
+            else if (val is FScriptStruct st)
+            {
+                ScanCasValue(st.StructType, depth + 1, roleBonus);
+            }
+            else if (val is FInstancedStruct inst)
+            {
+                ScanCasValue(inst.NonConstStruct, depth + 1, roleBonus);
+            }
+            else if (val is FStructFallback fb)
+            {
+                // Detect track Role ("Companion" / "Pet" / "Mimosa" vs "Player" / "Initiator" / "Prop")
+                int nextBonus = roleBonus;
+                foreach (var p in fb.Properties)
+                {
+                    var pn = p.Name.Text ?? "";
+                    if (pn.Equals("Role", StringComparison.OrdinalIgnoreCase)
+                        || pn.Equals("RoleName", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var rv = (p.Tag?.GenericValue?.ToString() ?? "").ToLowerInvariant();
+                        if (rv.Contains("player") || rv.Contains("initiator") || rv.Contains("prop") || rv.Contains("interactor"))
+                            return; // Skip human player / prop track inside CAS!
+                        if (rv.Contains("companion") || rv.Contains("pet") || rv.Contains("mimosa") || rv.Contains("sidekick"))
+                            nextBonus += 60;
+                    }
+                }
+                foreach (var p in fb.Properties)
+                {
+                    ScanCasValue(p.Tag?.GenericValue, depth + 1, nextBonus);
+                }
+            }
+            else if (val is UScriptArray arr)
+            {
+                foreach (var elem in arr.Properties)
+                    ScanCasValue(elem.GenericValue, depth + 1, roleBonus);
+            }
+            else if (val is FStructFallback[] fbArr)
+            {
+                foreach (var item in fbArr)
+                    ScanCasValue(item, depth + 1, roleBonus);
+            }
+        }
+
+        // Collect requested Emote variant tags (if user clicked a specific Gesto de compañero option)
+        var requestedEmoteTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        if (requestedVariantTags is not null)
+        {
+            foreach (var rawTag in requestedVariantTags)
+            {
+                var trimmed = rawTag.Trim();
+                if (string.IsNullOrEmpty(trimmed)) continue;
+                var shortT = trimmed.Contains(':') ? trimmed[(trimmed.IndexOf(':') + 1)..] : trimmed;
+                requestedEmoteTags.Add(shortT);
+                requestedEmoteTags.Add(trimmed);
+            }
+        }
+
+        // 1. Inspect FortCosmeticContextualAnimSceneEmoteVariant inside ItemVariants
+        var casEmoteAssets = new List<(UObject CasObj, int Priority)>();
+        foreach (var varObj in LoadObjectArray(companionObj, "ItemVariants"))
+        {
+            foreach (var optProp in new[] { "ContextualAnimSceneEmoteOptions", "EmoteOptions", "PartOptions", "GenericTagOptions" })
+            {
+                if (!varObj.TryGetValue(out FStructFallback[] optArr, optProp) || optArr is null || optArr.Length == 0)
+                    continue;
+
+                foreach (var opt in optArr)
+                {
+                    var optTag = ReadGameplayTagFromStruct(opt, "CustomizationVariantTag");
+                    var shortTag = ShortTagSuffix(optTag) ?? "";
+                    bool isRequested = !string.IsNullOrEmpty(shortTag) && requestedEmoteTags.Contains(shortTag);
+                    bool isDef = false;
+                    opt.TryGetValue(out isDef, "bIsDefault");
+
+                    foreach (var casProp in new[] { "ContextualAnimSceneEmote", "ContextualAnimSceneAsset", "EmoteSceneAsset", "EmoteMontage" })
+                    {
+                        UObject? loaded = null;
+                        if (opt.TryGetValue(out FSoftObjectPath softC, casProp) && !string.IsNullOrWhiteSpace(softC.AssetPathName.Text))
+                        {
+                            try { softC.TryLoad(out loaded); } catch { }
+                        }
+                        else if (opt.TryGetValue(out FPackageIndex pkgC, casProp) && !pkgC.IsNull)
+                        {
+                            try { pkgC.TryLoad(out loaded); } catch { }
+                        }
+                        if (loaded is UAnimationAsset directAnim)
+                        {
+                            ConsiderEmoteAnim(directAnim, isRequested ? 200 : isDef ? 80 : 40);
+                        }
+                        else if (loaded is not null)
+                        {
+                            casEmoteAssets.Add((loaded, isRequested ? 200 : isDef ? 80 : 40));
+                        }
+                    }
+                }
+            }
+        }
+
+        foreach (var (casObj, prio) in casEmoteAssets.OrderByDescending(x => x.Priority))
+        {
+            foreach (var p in casObj.Properties)
+                ScanCasValue(p.Tag?.GenericValue, 0, prio);
+            if (bestScore >= 200) break;
+        }
+
+        // 2. Direct pak scan inside CosmeticCompanions/Content/Assets/**/<Stem>/Animation/*Emote*
+        if (bestScore < 160 && !string.IsNullOrWhiteSpace(stem) && stem.Length >= 3)
+        {
+            var animCandidates = new List<(string PkgPath, int Score)>();
+            foreach (var key in provider.Files.Keys)
+            {
+                if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var norm = key.Replace('\\', '/');
+                var lower = norm.ToLowerInvariant();
+                if (!lower.Contains("cosmeticcompanions/content/")) continue;
+                if (!lower.Contains("/animation/") && !lower.Contains("/animations/")) continue;
+                if (IsExcludedCompanionEmotePath(lower)) continue;
+                if (lower.Contains("_add.uasset") || lower.Contains("additive")) continue;
+
+                var fname = Path.GetFileNameWithoutExtension(lower);
+                bool matchesStem = lower.Contains("/" + stemLower + "/")
+                    || fname.StartsWith(stemLower + "_")
+                    || fname.Contains("_" + stemLower + "_");
+                if (!matchesStem) continue;
+
+                int s = -1;
+                if (fname.Contains("emote_fe")) s = 260;
+                else if (fname.Contains("emote_retargeted")) s = 250;
+                else if (fname.EndsWith("_emote") || fname.EndsWith("_emote_m") || fname.EndsWith("_emote_montage")) s = 245;
+                else if (fname.Contains("_emote")) s = 220;
+                else if (fname.Contains("_interact") && !fname.Contains("_end") && !fname.Contains("_out")) s = 140;
+                else if (fname.Contains("react_happy") || fname.Contains("react_excited") || fname.Contains("celebrate")) s = 110;
+                if (s > 0)
+                {
+                    animCandidates.Add((norm[..^7], s));
+                }
+            }
+
+            foreach (var (pkgPath, sc) in animCandidates.OrderByDescending(x => x.Score).Take(6))
+            {
+                if (provider.TryLoadPackageObject(pkgPath, out var obj) && obj is UAnimationAsset a)
+                {
+                    ConsiderEmoteAnim(a, sc >= 200 ? 60 : 0);
+                    if (bestScore >= 240) break;
+                }
+            }
+        }
+
+        // 3. InteractionSceneAsset fallback (CAS_*_Interact) if pet has no emote clip
+        if (bestEmote is null && TryLoadReferencedObject<UObject>(companionObj, "InteractionSceneAsset", out var interactCas) && interactCas is not null)
+        {
+            foreach (var p in interactCas.Properties)
+                ScanCasValue(p.Tag?.GenericValue, 0, 10);
+        }
+
+        return bestEmote;
+    }
+
     private static bool IsBlockedCompanionIdleBoneName(string boneName)
     {
         if (string.IsNullOrWhiteSpace(boneName)) return true;
@@ -3082,37 +4304,62 @@ public static class Program
         return IsBlockedEmoteAnimBoneName(boneName);
     }
 
-    private static void TryEmbedCompanionIdleAnimation(
+    private static bool TryEmbedCompanionIdleAnimation(
         UAnimationAsset idleAnim,
         Dictionary<string, NodeBuilder> sharedBones,
         string clipName,
         UAnimationAsset? baseStandPoseAnim = null,
-        UAnimationAsset? tailOverlayAnim = null)
+        UAnimationAsset? tailOverlayAnim = null,
+        float maxDurationSeconds = 12.0f,
+        PoseAssetData? poseAsset = null,
+        Dictionary<string, List<(float Time, float Value)>>? fallbackFaceCurves = null,
+        float fallbackFaceLoopDur = 0f,
+        bool allowAnimatedAttachBones = false)
     {
+        bool anyAttachAnimated = false;
         try
         {
             var (animSet, _) = ConvertAnimsResilient(idleAnim);
-            if (animSet.Sequences.Count == 0) return;
+            if (animSet.Sequences.Count == 0) return false;
 
-            var seq = animSet.Sequences
+            // For non-additive multi-segment UAnimMontages (such as CompanionEmotes with Intro + Loop + Outro),
+            // preserve every segment in chronological order; for single sequences, sample that sequence directly.
+            var validSeqs = animSet.Sequences
                 .Where(s => s.NumFrames > 0 && s.Tracks.Count > 0)
-                .OrderByDescending(s => s.NumFrames)
-                .FirstOrDefault();
-            if (seq is null) return;
+                .OrderBy(s => s.StartPos)
+                .ToList();
+            if (validSeqs.Count == 0) return false;
+
+            var seq = validSeqs.OrderByDescending(s => s.NumFrames).First();
+            bool multiSegmentMontage = idleAnim is UAnimMontage
+                && validSeqs.Count > 1
+                && validSeqs.All(s => !s._hasAdditiveTracks);
 
             // Detect whether this sequence is a cooked raw additive loop (AAT_LocalSpaceBase with stripped RefPoseSeq)
             // so we compose its local-space deltas onto baseStandPoseAnim (*_COR_Stand_Pose) instead of writing raw
             // additive identity quaternions directly as absolute bone orientations!
-            bool isRawAdditive = seq._hasAdditiveTracks
+            bool isRawAdditive = !multiSegmentMontage && (seq._hasAdditiveTracks
                 || (idleAnim is UAnimSequence uSeq
                     && uSeq.AdditiveAnimType != EAdditiveAnimationType.AAT_None
-                    && !uSeq.IsValidAdditive());
+                    && !uSeq.IsValidAdditive()));
 
             var refSkel = animSet.Skeleton.ReferenceSkeleton;
             var boneInfos = refSkel.FinalRefBoneInfo;
             var bonePoses = refSkel.FinalRefBonePose;
             int boneCount = Math.Min(Math.Min(boneInfos.Length, bonePoses.Length), seq.Tracks.Count);
-            if (boneCount == 0) return;
+            if (boneCount == 0) return false;
+
+            // Extract sequence's own facial FloatCurves (e.g. MarlinYeast_Emote 36 curves, DiaryFlash_Emote_FE 43 curves, HiFive 68 curves!)
+            var seqFloatCurves = ExtractSequenceFloatCurves(idleAnim, out _);
+            bool seqHasBlinkOrFaceCurves = seqFloatCurves.Any(kv =>
+                kv.Key.Contains("blink", StringComparison.OrdinalIgnoreCase)
+                && kv.Value.Count > 0
+                && kv.Value.Max(k => MathF.Abs(k.Value)) > 0.15f);
+
+            // If this is LobbyIdle and the sequence lacks facial blinking curves, overlay DefaultFaceIdle_Frontend_Add!
+            bool useFallbackFace = !seqHasBlinkOrFaceCurves && fallbackFaceCurves is { Count: > 0 } && poseAsset is not null;
+            var activeFaceCurves = useFallbackFace ? fallbackFaceCurves! : seqFloatCurves;
+            float activeFaceLoopDur = useFallbackFace ? fallbackFaceLoopDur : 0f;
 
             // Extract calm standing base pose (frame 0 of *_COR_Stand_Pose / *_Pose_Idle) when composing raw additives
             var standBaseRot = new Dictionary<string, FQuat>(StringComparer.OrdinalIgnoreCase);
@@ -3151,8 +4398,20 @@ public static class Program
                 bonesCI.TryAdd(kv.Key, kv.Value);
             }
 
+            // Guard: for extra secondary clips (Interact / ReactHappy / ActionExtra), verify the animation's
+            // skeleton genuinely matches this companion (>= 16 overlapping bones) before emitting a clip!
+            if (!clipName.Equals("LobbyIdle", StringComparison.OrdinalIgnoreCase)
+                && !clipName.Equals("CompanionEmote", StringComparison.OrdinalIgnoreCase))
+            {
+                int matchedOverlap = 0;
+                for (int i = 0; i < boneCount; i++)
+                {
+                    if (bonesCI.ContainsKey(boneInfos[i].Name.Text)) matchedOverlap++;
+                }
+                if (matchedOverlap < 16) return false;
+            }
+
             // Precompute source world-space rest rotations so every bone uses world-aligned delta retargeting
-            // (eliminates 90/180-deg ear, shoulder, fin, eye, and finger twists across different companion rigs!).
             var srcWorldRest = new Quaternion[boneCount];
             for (int i = 0; i < boneCount; i++)
             {
@@ -3188,33 +4447,127 @@ public static class Program
 
             float fps = seq.FramesPerSecond > 1.0f ? seq.FramesPerSecond : 30.0f;
             int numFrames = Math.Max(1, seq.NumFrames);
-            float maxDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, 12.0f);
+            float baseClipDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, maxDurationSeconds);
             int step = Math.Max(1, (int)MathF.Round(fps / 15.0f));
 
-            var sampleFrames = new List<(int Frame, float TimeSec)>();
-            for (int f = 0; f < numFrames; f += step)
+            // Build timeline sample table: supports single-sequence loops, extended LobbyIdle facial blink loops,
+            // AND multi-segment CompanionEmote montages!
+            var sampleFrames = new List<(CAnimSequence Seq, int Frame, float TimeSec)>();
+            if (multiSegmentMontage)
             {
-                float tSec = f / fps;
-                if (tSec > maxDur + 0.001f) break;
-                sampleFrames.Add((f, tSec));
+                float cursor = 0f;
+                foreach (var seg in validSeqs)
+                {
+                    float sFps = seg.FramesPerSecond > 1.0f ? seg.FramesPerSecond : 30.0f;
+                    int sFrames = Math.Max(1, seg.NumFrames);
+                    float segLen = seg.AnimEndTime > 0.02f ? seg.AnimEndTime : sFrames / sFps;
+                    float segStart = seg.StartPos > cursor ? seg.StartPos : cursor;
+                    int sStep = Math.Max(1, (int)MathF.Round(sFps / 15.0f));
+                    for (int f = 0; f < sFrames; f += sStep)
+                    {
+                        float localSec = f / sFps;
+                        if (localSec > segLen + 0.001f) break;
+                        float tSec = segStart + localSec;
+                        if (tSec > maxDurationSeconds + 0.001f) break;
+                        if (sampleFrames.Count == 0 || tSec > sampleFrames[^1].TimeSec + 0.001f)
+                            sampleFrames.Add((seg, f, tSec));
+                    }
+                    cursor = segStart + segLen;
+                    if (cursor >= maxDurationSeconds) break;
+                }
             }
-            if (sampleFrames.Count == 0) sampleFrames.Add((0, 0f));
+            else if (useFallbackFace && fallbackFaceLoopDur > baseClipDur + 0.5f && baseClipDur >= 0.4f)
+            {
+                // Repeat the short breathing loop smoothly to match a full natural blink cycle (~4.27s)!
+                int repeats = Math.Clamp((int)MathF.Ceiling(fallbackFaceLoopDur / baseClipDur), 1, 6);
+                float totalDur = MathF.Min(baseClipDur * repeats, MathF.Min(maxDurationSeconds, 6.5f));
+                float dt = MathF.Max(1f / 15f, step / fps);
+                for (float t = 0f; t <= totalDur + 0.001f; t += dt)
+                {
+                    float localT = t % baseClipDur;
+                    int f = Math.Clamp((int)MathF.Round(localT * fps), 0, numFrames - 1);
+                    sampleFrames.Add((seq, f, t));
+                }
+            }
+            else
+            {
+                for (int f = 0; f < numFrames; f += step)
+                {
+                    float tSec = f / fps;
+                    if (tSec > baseClipDur + 0.001f) break;
+                    sampleFrames.Add((seq, f, tSec));
+                }
+            }
+            if (sampleFrames.Count == 0) sampleFrames.Add((seq, 0, 0f));
 
-            // Track animated local transforms per bone so root-parented attach_emote_* accessory bones
-            // (e.g. Puss in Boots' hat, Mr. PB's top hat, Empress's crown, Calabagato's pumpkin, Calm Capy's orange)
-            // stay rigidly locked to the companion's head/body on every frame instead of floating or snapping 90 deg!
+            // Pre-evaluate UPoseAsset facial deltas for every sample frame!
+            Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)>[]? poseDeltasPerFrame = null;
+            var poseDrivenBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (poseAsset is not null && activeFaceCurves.Count > 0)
+            {
+                poseDeltasPerFrame = new Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)>[sampleFrames.Count];
+                for (int si = 0; si < sampleFrames.Count; si++)
+                {
+                    var dMap = EvaluatePoseAssetAtTime(poseAsset, activeFaceCurves, sampleFrames[si].TimeSec, activeFaceLoopDur);
+                    poseDeltasPerFrame[si] = dMap;
+                    foreach (var k in dMap.Keys) poseDrivenBones.Add(k);
+                }
+            }
+
+            // Detect which attach / attach_emote_* bones are GENUINELY animated in this clip (e.g. Puss in Boots
+            // taking his hat off into his paws during CompanionEmote: 177.8 deg rotation + 39.4 cm translation!).
+            var animatedAttachBoneNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (allowAnimatedAttachBones)
+            {
+                for (int b = 0; b < boneCount; b++)
+                {
+                    var bn = boneInfos[b].Name.Text;
+                    if (!bn.Equals("attach", StringComparison.OrdinalIgnoreCase)
+                        && !bn.StartsWith("attach_emote", StringComparison.OrdinalIgnoreCase))
+                        continue;
+                    var tr = seq.Tracks[b];
+                    if (!tr.HasKeys()) continue;
+                    var bp = bonePoses[b];
+                    var q0 = bp.Rotation; var p0 = bp.Translation; var s0 = bp.Scale3D;
+                    tr.GetBoneTransform(0, numFrames, ref q0, ref p0, ref s0);
+                    float maxDeg = 0f, maxCm = 0f;
+                    int probeStep = Math.Max(1, numFrames / 14);
+                    for (int fi = 0; fi < numFrames; fi += probeStep)
+                    {
+                        var q = bp.Rotation; var p = bp.Translation; var s = bp.Scale3D;
+                        tr.GetBoneTransform(fi, numFrames, ref q, ref p, ref s);
+                        float dot = MathF.Abs(q.X * q0.X + q.Y * q0.Y + q.Z * q0.Z + q.W * q0.W);
+                        float deg = 2f * MathF.Acos(Math.Clamp(dot, 0f, 1f)) * 180f / MathF.PI;
+                        if (deg > maxDeg) maxDeg = deg;
+                        float dx = p.X - p0.X, dy = p.Y - p0.Y, dz = p.Z - p0.Z;
+                        float cm = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                        if (cm > maxCm) maxCm = cm;
+                    }
+                    if (maxDeg > 2.5f || maxCm > 1.0f)
+                    {
+                        animatedAttachBoneNames.Add(bn);
+                        anyAttachAnimated = true;
+                    }
+                }
+            }
+
             var animatedLocalRots = new Dictionary<NodeBuilder, Quaternion[]>();
             var animatedLocalPos = new Dictionary<NodeBuilder, Vector3[]>();
+            var handledBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int b = 0; b < boneCount; b++)
             {
                 var track = seq.Tracks[b];
                 var bName = boneInfos[b].Name.Text;
+                bool isAnimAttach = animatedAttachBoneNames.Contains(bName);
                 bool hasBaseRot = isRawAdditive && standBaseRot.ContainsKey(bName);
                 bool hasBasePos = isRawAdditive && standBasePos.ContainsKey(bName);
-                if (!track.HasKeys() && !hasBaseRot && !hasBasePos) continue;
-                if (IsBlockedCompanionIdleBoneName(bName)) continue;
+                bool hasPoseDelta = poseDrivenBones.Contains(bName);
+                if (!track.HasKeys() && !hasBaseRot && !hasBasePos && !hasPoseDelta) continue;
+                if (!isAnimAttach && IsBlockedCompanionIdleBoneName(bName)) continue;
                 if (!bonesCI.TryGetValue(bName, out var targetNode)) continue;
+
+                handledBones.Add(bName);
 
                 var basePose = bonePoses[b];
                 var srcLocalRest = ToGltfQuaternion(basePose.Rotation);
@@ -3227,17 +4580,29 @@ public static class Program
                 var qAlign = Quaternion.Normalize(Quaternion.Inverse(tgtWorldRest) * srcWorldRest[b]);
                 var qAlignInv = Quaternion.Inverse(qAlign);
 
+                // For parent-space translation delta alignment (maps UE local delta into target parent frame)
+                Quaternion qParentAlign = Quaternion.Identity;
+                if (targetNode.Parent is not null && boneInfos[b].ParentIndex >= 0 && boneInfos[b].ParentIndex < boneCount)
+                {
+                    var tgtParentWorld = GetNodeWorldRotation(targetNode.Parent);
+                    var srcParentWorld = srcWorldRest[boneInfos[b].ParentIndex];
+                    qParentAlign = Quaternion.Normalize(Quaternion.Inverse(tgtParentWorld) * srcParentWorld);
+                }
+
                 var standQ = standBaseRot.TryGetValue(bName, out var sbq) ? sbq : basePose.Rotation;
                 var standP = standBasePos.TryGetValue(bName, out var sbp) ? sbp : basePose.Translation;
 
-                bool emitRot = track.KeyQuat.Length > 0 || hasBaseRot;
-                var rotCurve = emitRot ? targetNode.UseRotation(clipName) : null;
-                bool allowPos = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
+                bool isHipBone = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("hips", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("cog", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("body_01", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("root_jnt", StringComparison.OrdinalIgnoreCase);
-                bool emitPos = allowPos && (track.KeyPos.Length > 0 || hasBasePos);
+                bool isFaceOrProp = IsCompanionFacialOrPropBone(bName);
+                bool allowPos = isHipBone || isAnimAttach || isFaceOrProp || hasPoseDelta;
+
+                bool emitRot = track.KeyQuat.Length > 0 || hasBaseRot || hasPoseDelta;
+                var rotCurve = emitRot ? targetNode.UseRotation(clipName) : null;
+                bool emitPos = allowPos && (track.KeyPos.Length > 0 || hasBasePos || hasPoseDelta);
                 var posCurve = emitPos ? targetNode.UseTranslation(clipName) : null;
 
                 var rotSamples = rotCurve is not null ? new Quaternion[sampleFrames.Count] : null;
@@ -3246,7 +4611,9 @@ public static class Program
                 Quaternion? prevQ = null;
                 for (int si = 0; si < sampleFrames.Count; si++)
                 {
-                    var (f, tSec) = sampleFrames[si];
+                    var (curSeq, f, tSec) = sampleFrames[si];
+                    var curTrack = b < curSeq.Tracks.Count ? curSeq.Tracks[b] : track;
+                    int curNumFrames = Math.Max(1, curSeq.NumFrames);
                     FQuat q;
                     FVector p;
                     if (isRawAdditive)
@@ -3254,22 +4621,32 @@ public static class Program
                         var qAdd = FQuat.Identity;
                         var pAdd = FVector.ZeroVector;
                         var sAdd = FVector.ZeroVector;
-                        if (track.HasKeys())
+                        if (curTrack.HasKeys())
                         {
-                            track.GetBoneTransform(f, numFrames, ref qAdd, ref pAdd, ref sAdd);
+                            curTrack.GetBoneTransform(f, curNumFrames, ref qAdd, ref pAdd, ref sAdd);
                         }
-                        // Exact UE AAT_LocalSpaceBase composition (FPoseBone.AccumulateWithAdditiveScale):
-                        // fullRot = addRot * baseRot, fullPos = basePos + addPos
-                        q = track.KeyQuat.Length > 0 ? (qAdd * standQ) : standQ;
+                        q = curTrack.KeyQuat.Length > 0 ? (qAdd * standQ) : standQ;
                         q.Normalize();
-                        p = track.KeyPos.Length > 0 ? (standP + pAdd) : standP;
+                        p = curTrack.KeyPos.Length > 0 ? (standP + pAdd) : standP;
                     }
                     else
                     {
                         q = basePose.Rotation;
                         p = basePose.Translation;
                         var s = basePose.Scale3D;
-                        track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+                        if (curTrack.HasKeys())
+                        {
+                            curTrack.GetBoneTransform(f, curNumFrames, ref q, ref p, ref s);
+                        }
+                    }
+
+                    // Compose UPoseAsset additive facial deltas onto the bone's animated local transform!
+                    if (hasPoseDelta && poseDeltasPerFrame is not null
+                        && poseDeltasPerFrame[si].TryGetValue(bName, out var pDelta))
+                    {
+                        q = pDelta.DeltaRot * q;
+                        q.Normalize();
+                        p = p + pDelta.DeltaPos;
                     }
 
                     if (rotCurve is not null)
@@ -3287,7 +4664,16 @@ public static class Program
                     if (posCurve is not null)
                     {
                         var curPos = (Vector3)Gltf.SwapYZ(p * UnitScale);
-                        var gp = tgtRestPos + (curPos - srcRestPos) * hipScale;
+                        var deltaPos = curPos - srcRestPos;
+                        Vector3 gp;
+                        if (isHipBone || isAnimAttach)
+                        {
+                            gp = tgtRestPos + deltaPos * hipScale;
+                        }
+                        else
+                        {
+                            gp = tgtRestPos + Vector3.Transform(deltaPos, qParentAlign);
+                        }
                         if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
                         {
                             posCurve.SetPoint(tSec, gp);
@@ -3302,6 +4688,42 @@ public static class Program
 
                 if (rotSamples is not null) animatedLocalRots[targetNode] = rotSamples;
                 if (posSamples is not null) animatedLocalPos[targetNode] = posSamples;
+            }
+
+            // Apply UPoseAsset facial deltas to any facial bone present on the companion mesh
+            // that did NOT appear in the animation skeleton's track list at all!
+            if (poseDeltasPerFrame is not null && poseDrivenBones.Count > 0)
+            {
+                foreach (var pBone in poseDrivenBones)
+                {
+                    if (handledBones.Contains(pBone)) continue;
+                    if (!bonesCI.TryGetValue(pBone, out var targetNode)) continue;
+
+                    var tgtLocalRest = Quaternion.Normalize(targetNode.LocalTransform.Rotation);
+                    var tgtRestPos = targetNode.LocalTransform.Translation;
+                    var rotCurve = targetNode.UseRotation(clipName);
+                    var posCurve = targetNode.UseTranslation(clipName);
+                    Quaternion? prevQ = null;
+                    for (int si = 0; si < sampleFrames.Count; si++)
+                    {
+                        float tSec = sampleFrames[si].TimeSec;
+                        Quaternion outQ = tgtLocalRest;
+                        Vector3 outP = tgtRestPos;
+                        if (poseDeltasPerFrame[si].TryGetValue(pBone, out var pDelta))
+                        {
+                            var gDeltaQ = ToGltfQuaternion(pDelta.DeltaRot);
+                            outQ = Quaternion.Normalize(gDeltaQ * tgtLocalRest);
+                            var gDeltaP = (Vector3)Gltf.SwapYZ(pDelta.DeltaPos * UnitScale);
+                            if (float.IsFinite(gDeltaP.X) && float.IsFinite(gDeltaP.Y) && float.IsFinite(gDeltaP.Z))
+                                outP = tgtRestPos + gDeltaP;
+                        }
+                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, outQ) < 0f)
+                            outQ = new Quaternion(-outQ.X, -outQ.Y, -outQ.Z, -outQ.W);
+                        prevQ = outQ;
+                        rotCurve.SetPoint(tSec, outQ);
+                        posCurve.SetPoint(tSec, outP);
+                    }
+                }
             }
 
             // Optional gentle tail-wag overlay for quadrupeds (*_COR_Tail_Mild_ADD)
@@ -3441,6 +4863,9 @@ public static class Program
                         if (!bn.Equals("attach", StringComparison.OrdinalIgnoreCase)
                             && !bn.StartsWith("attach_emote", StringComparison.OrdinalIgnoreCase))
                             continue;
+                        // NEVER overwrite an attach_emote_* bone that has real emote choreography (e.g. Puss in Boots holding his hat!)
+                        if (animatedAttachBoneNames.Contains(bn))
+                            continue;
                         if (attachNode.LocalTransform.Translation.LengthSquared() <= 0.0004f)
                             continue;
 
@@ -3491,6 +4916,282 @@ public static class Program
             }
         }
         catch { }
+        return anyAttachAnimated;
+    }
+
+    /// <summary>
+    /// Extracts genuine Niagara/Particle VFX notifies AND optional sibling Emote 3D Props
+    /// (`Props/Emotes/<Stem>/*` + `*_Prop_Emote_M` / `*_Emote_Prop_Montage`) for CompanionEmotes!
+    /// </summary>
+    private static void ExtractCompanionEmoteVfxAndProps(
+        DefaultFileProvider provider,
+        UObject companionObj,
+        UAnimationAsset companionEmoteAnim,
+        bool attachAlreadyAnimated,
+        Dictionary<string, NodeBuilder> sharedBones,
+        NodeBuilder armatureRoot,
+        SceneBuilder sceneBuilder,
+        ExportOptions options,
+        ExportSession session,
+        GltfMaterialFormat materialFormat,
+        Dictionary<string, MaterialBuilder> materialCache,
+        JsonArray propsMeta,
+        JsonArray vfxMeta,
+        float totalDuration)
+    {
+        var stem = ExtractCosmeticStem(companionObj.Name);
+        var stemLower = stem.ToLowerInvariant();
+
+        void HarvestVfxFromAnim(UAnimationAsset? anim, string defaultSocket)
+        {
+            if (anim is null) return;
+            if (!anim.TryGetValue(out FStructFallback[] notifies, "Notifies") || notifies is null) return;
+            foreach (var n in notifies)
+            {
+                try
+                {
+                    UObject? tgt = null;
+                    if (n.TryGetValue(out FPackageIndex sr, "NotifyStateClass") && !sr.IsNull) sr.TryLoad(out tgt);
+                    else if (n.TryGetValue(out FPackageIndex nr, "Notify") && !nr.IsNull) nr.TryLoad(out tgt);
+                    if (tgt is null) continue;
+                    var tType = tgt.ExportType;
+                    if (!tType.Contains("Niagara", StringComparison.OrdinalIgnoreCase)
+                        && !tType.Contains("Particle", StringComparison.OrdinalIgnoreCase))
+                        continue;
+
+                    float st = ExtractNotifyStartTime(n);
+                    float dur = 0f;
+                    n.TryGetValue(out dur, "Duration");
+                    if (dur <= 0.05f) dur = 0.9f;
+
+                    string tmpl = "";
+                    foreach (var tProp in new[] { "Template", "PSTemplate", "NiagaraSystem", "SystemTemplate" })
+                    {
+                        if (tgt.TryGetValue(out FPackageIndex tPkg, tProp) && !tPkg.IsNull)
+                        {
+                            tmpl = tPkg.Name;
+                            break;
+                        }
+                        if (tgt.TryGetValue(out FSoftObjectPath tSoft, tProp) && !string.IsNullOrWhiteSpace(tSoft.AssetPathName.Text))
+                        {
+                            tmpl = Path.GetFileNameWithoutExtension(NormalizeAssetObjectPath(tSoft.AssetPathName.Text));
+                            break;
+                        }
+                    }
+
+                    Vector3 locOff = Vector3.Zero;
+                    if (tgt.TryGetValue(out FVector lv, "LocationOffset"))
+                        locOff = (Vector3)Gltf.SwapYZ(lv * UnitScale);
+
+                    string sock = defaultSocket;
+                    if (tgt.TryGetValue(out FName sn, "SocketName") && !string.IsNullOrWhiteSpace(sn.Text) && sn.Text != "None")
+                        sock = sharedBones.ContainsKey(sn.Text) ? sn.Text : defaultSocket;
+
+                    vfxMeta.Add(new JsonObject
+                    {
+                        ["name"] = tgt.Name,
+                        ["templateName"] = string.IsNullOrWhiteSpace(tmpl) ? tType : tmpl,
+                        ["socketName"] = sock,
+                        ["locationOffset"] = new JsonArray(MathF.Round(locOff.X, 4), MathF.Round(locOff.Y, 4), MathF.Round(locOff.Z, 4)),
+                        ["startTime"] = MathF.Round(st, 3),
+                        ["duration"] = MathF.Round(dur, 3),
+                        ["sizeMultiplier"] = 0.75f,
+                        ["spawnCountMultiplier"] = 1.0f,
+                        ["colorA"] = TryReadHexColor(tgt, "ColorA") ?? TryReadHexColor(tgt, "Color") ?? TryReadHexColor(tgt, "PrimaryColor"),
+                        ["colorB"] = TryReadHexColor(tgt, "ColorB") ?? TryReadHexColor(tgt, "SecondaryColor"),
+                        ["colorC"] = TryReadHexColor(tgt, "ColorC")
+                    });
+                }
+                catch { }
+            }
+        }
+
+        // 1. Harvest VFX notifies directly from CompanionEmote montage/sequence
+        HarvestVfxFromAnim(companionEmoteAnim, sharedBones.ContainsKey("root") ? "root" : "pelvis");
+
+        // 2. Discover sibling *_Prop_Emote_M / *_Emote_Prop_Montage & Props/Emotes/<Stem>/Meshes/*
+        if (string.IsNullOrWhiteSpace(stemLower) || stemLower.Length < 3) return;
+
+        UAnimationAsset? propEmoteAnim = null;
+        string? propMeshPkgPath = null;
+        foreach (var key in provider.Files.Keys)
+        {
+            if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+            var norm = key.Replace('\\', '/');
+            var lower = norm.ToLowerInvariant();
+            if (!lower.Contains("cosmeticcompanions/content/")) continue;
+
+            var fn = Path.GetFileNameWithoutExtension(lower);
+            if ((lower.Contains("/" + stemLower + "/") || fn.Contains(stemLower))
+                && (fn.Contains("prop_emote") || fn.Contains("emote_prop")))
+            {
+                if (propEmoteAnim is null || fn.EndsWith("_m") || fn.EndsWith("_montage"))
+                {
+                    if (provider.TryLoadPackageObject(norm[..^7], out var pa) && pa is UAnimationAsset paa)
+                        propEmoteAnim = paa;
+                }
+            }
+            if (lower.Contains($"/props/emotes/{stemLower}/")
+                && (fn.StartsWith("skm_") || fn.StartsWith("sm_") || fn.StartsWith("sk_"))
+                && !fn.Contains("skeleton") && !fn.Contains("animbp") && !fn.Contains("physics"))
+            {
+                // For pets like MarlinYeast whose own attach_emote_01 hat is already animated in-place,
+                // skip spawning the HideAcc duplicate gadget hat!
+                if (attachAlreadyAnimated && fn.Contains("gadget")) continue;
+                propMeshPkgPath ??= norm[..^7];
+            }
+        }
+
+        // Harvest Niagara VFX notifies embedded on the sibling Prop_Emote montage (e.g. MarlinYeast PropSpawn sparkles!)
+        if (propEmoteAnim is not null)
+        {
+            HarvestVfxFromAnim(propEmoteAnim, sharedBones.ContainsKey("root") ? "root" : "pelvis");
+        }
+
+        // Export dedicated external companion emote 3D prop (e.g. Maracas, Scroll, Pac-Man prop, Popcorn bucket)
+        if (propMeshPkgPath is not null && provider.TryLoadPackageObject(propMeshPkgPath, out var propObj) && propObj is not null)
+        {
+            try
+            {
+                string parentBoneName = sharedBones.ContainsKey("root") ? "root" : sharedBones.Keys.First();
+                var parentNode = sharedBones.TryGetValue(parentBoneName, out var pn) ? pn : armatureRoot;
+                string propNodeName = $"EMOTE_PROP_0__{parentBoneName}";
+                var propMountNode = parentNode.CreateNode(propNodeName);
+                int exported = 0;
+
+                if (propObj is USkeletalMesh pSkel)
+                {
+                    using var pDto = new SkeletalMeshDto(pSkel, options);
+                    if (pDto.LODs.Count > 0)
+                    {
+                        var pBones = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
+                        var pJoints = MergeSkeletonBones(pDto.Bones, propMountNode, pBones, "prop0__");
+                        if (propEmoteAnim is not null)
+                        {
+                            try
+                            {
+                                var (pSet, _) = ConvertAnimsResilient(propEmoteAnim);
+                                var validPropSeqs = pSet.Sequences.Where(s => !s.IsAdditive && s.NumFrames > 0 && s.Tracks.Count > 0).OrderBy(s => s.StartPos).ToList();
+                                if (validPropSeqs.Count > 0)
+                                    ApplyPropAnimationsToNodes(validPropSeqs, pDto.Bones, pJoints, "CompanionEmote", 0f, totalDuration);
+                            }
+                            catch { }
+                        }
+                        var pMb = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexJoints4>($"{propNodeName}_{pSkel.Name}");
+                        PopulateMeshSections(pMb, pDto.LODs[0], new Dictionary<int, UMaterialInterface>(), null, options, session, materialFormat, materialCache, isSkinned: true);
+                        sceneBuilder.AddSkinnedMesh(pMb, propMountNode.WorldMatrix, pJoints);
+                        exported++;
+                    }
+                }
+                else if (propObj is UStaticMesh pStat)
+                {
+                    using var pDto = new StaticMeshDto(pStat, options);
+                    if (pDto.LODs.Count > 0)
+                    {
+                        var pMb = new MeshBuilder<VERTEX, VertexColorXTextureX, VertexEmpty>($"{propNodeName}_{pStat.Name}");
+                        PopulateMeshSections(pMb, pDto.LODs[0], new Dictionary<int, UMaterialInterface>(), null, options, session, materialFormat, materialCache, isSkinned: false);
+                        sceneBuilder.AddRigidMesh(pMb, propMountNode);
+                        exported++;
+                    }
+                }
+
+                if (exported > 0)
+                {
+                    propsMeta.Add(new JsonObject
+                    {
+                        ["nodeName"] = propNodeName,
+                        ["propName"] = propObj.Name,
+                        ["socketName"] = parentBoneName,
+                        ["startTime"] = 0f,
+                        ["duration"] = MathF.Round(totalDuration, 3),
+                        ["hasPropAnim"] = propEmoteAnim is not null
+                    });
+                }
+            }
+            catch { }
+        }
+
+        // Also check CosmeticCompanions/Content/FX/Builtins/<Stem> if no notifies were harvested directly
+        if (vfxMeta.Count == 0)
+        {
+            foreach (var key in provider.Files.Keys)
+            {
+                if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var norm = key.Replace('\\', '/');
+                var lower = norm.ToLowerInvariant();
+                if (!lower.Contains($"cosmeticcompanions/content/fx/builtins/{stemLower}/")) continue;
+                var fn = Path.GetFileNameWithoutExtension(norm);
+                if (!fn.Contains("Emote", StringComparison.OrdinalIgnoreCase)) continue;
+                vfxMeta.Add(new JsonObject
+                {
+                    ["name"] = fn,
+                    ["templateName"] = fn,
+                    ["socketName"] = sharedBones.ContainsKey("pelvis") ? "pelvis" : "root",
+                    ["locationOffset"] = new JsonArray(0f, 0.35f, 0f),
+                    ["startTime"] = 0.35f,
+                    ["duration"] = MathF.Round(MathF.Max(2.5f, totalDuration - 0.8f), 3),
+                    ["sizeMultiplier"] = 0.75f,
+                    ["spawnCountMultiplier"] = 1.0f
+                });
+                if (vfxMeta.Count >= 2) break;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Serializes a Skin's own UPoseAsset facial bone deltas (in glTF coordinates) for bones present
+    /// in the exported skin skeleton so Three.js Studio retargeting can evaluate ANY Fortnite emote's
+    /// facial curves with 100% exact per-skin head anatomy!
+    /// </summary>
+    private static JsonObject? BuildSkinFacePosesJson(PoseAssetData poseAsset, Dictionary<string, NodeBuilder> sharedBones)
+    {
+        var posesJson = new JsonObject();
+        foreach (var kv in poseAsset.PosesByName)
+        {
+            var poseArr = new JsonArray();
+            var usedBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var d in kv.Value)
+            {
+                NodeBuilder? boneNode = null;
+                bool matchedExact = false;
+                if (sharedBones.TryGetValue(d.BoneName, out var exactNode))
+                {
+                    boneNode = exactNode;
+                    matchedExact = true;
+                }
+                else if (SkinFacialBoneAliases.TryGetValue(d.BoneName, out var aliases))
+                {
+                    foreach (var al in aliases)
+                    {
+                        if (sharedBones.TryGetValue(al, out var alNode))
+                        {
+                            boneNode = alNode;
+                            break;
+                        }
+                    }
+                }
+                if (boneNode is null || !usedBones.Add(boneNode.Name)) continue;
+
+                var gq = ToGltfQuaternion(d.Rotation);
+                if (!matchedExact)
+                    gq = AlignPoseDeltaToTargetParent(gq, d.BoneName, boneNode, poseAsset);
+                if (gq.W < 0f) gq = new Quaternion(-gq.X, -gq.Y, -gq.Z, -gq.W);
+                var gp = (Vector3)Gltf.SwapYZ(d.Location * UnitScale);
+                bool hasRot = MathF.Abs(1f - gq.W) > 1e-4f;
+                // Only emit position deltas on exact matching head rigs (MetaHuman FACIAL_* uses rotation-only deltas to avoid stretching)
+                bool hasPos = matchedExact && gp.LengthSquared() > 1e-8f;
+                if (!hasRot && !hasPos) continue;
+                poseArr.Add(new JsonObject
+                {
+                    ["b"] = boneNode.Name,
+                    ["q"] = hasRot ? new JsonArray(MathF.Round(gq.X, 4), MathF.Round(gq.Y, 4), MathF.Round(gq.Z, 4), MathF.Round(gq.W, 4)) : null,
+                    ["p"] = hasPos ? new JsonArray(MathF.Round(gp.X, 5), MathF.Round(gp.Y, 5), MathF.Round(gp.Z, 5)) : null
+                });
+            }
+            if (poseArr.Count > 0)
+                posesJson[kv.Key.ToLowerInvariant()] = poseArr;
+        }
+        return posesJson.Count > 0 ? posesJson : null;
     }
 
     /// <summary>
@@ -3649,7 +5350,10 @@ public static class Program
     private static void TryEmbedLobbyIdleAnimation(
         UAnimationAsset idleAnim,
         Dictionary<string, NodeBuilder> sharedBones,
-        string clipName)
+        string clipName,
+        PoseAssetData? poseAsset = null,
+        Dictionary<string, List<(float Time, float Value)>>? fallbackFaceCurves = null,
+        float fallbackFaceLoopDur = 0f)
     {
         try
         {
@@ -3712,7 +5416,7 @@ public static class Program
                 ["hand_r"] = ["handRet_r", "dfrm_hand_r"],
             };
 
-            // Facial alias bridge (Classic Fortnite face rig <-> UE5 MetaHuman FACIAL_* rig)
+            // Expanded bidirectional facial alias bridge (Classic Fortnite face rig <-> UE5 MetaHuman FACIAL_* rig)
             var facialAliases = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase)
             {
                 ["c_jaw"] = ["FACIAL_C_Jaw", "jaw"],
@@ -3721,36 +5425,89 @@ public static class Program
                 ["r_eye"] = ["FACIAL_R_Eye", "r_eyeball"],
                 ["l_eyeball"] = ["L_eye", "FACIAL_L_Eye"],
                 ["r_eyeball"] = ["R_eye", "FACIAL_R_Eye"],
+                ["l_eye_lid_upper_mid"] = ["L_lid_upper_mid", "FACIAL_L_EyelidUpperA"],
+                ["r_eye_lid_upper_mid"] = ["R_lid_upper_mid", "FACIAL_R_EyelidUpperA"],
                 ["l_lid_upper_mid"] = ["L_eye_lid_upper_mid", "FACIAL_L_EyelidUpperA"],
                 ["r_lid_upper_mid"] = ["R_eye_lid_upper_mid", "FACIAL_R_EyelidUpperA"],
+                ["l_eye_lid_lower_mid"] = ["L_lid_lower_mid", "FACIAL_L_EyelidLowerA"],
+                ["r_eye_lid_lower_mid"] = ["R_lid_lower_mid", "FACIAL_R_EyelidLowerA"],
                 ["l_lid_lower_mid"] = ["L_eye_lid_lower_mid", "FACIAL_L_EyelidLowerA"],
                 ["r_lid_lower_mid"] = ["R_eye_lid_lower_mid", "FACIAL_R_EyelidLowerA"],
                 ["l_lip_corner"] = ["FACIAL_L_LipCorner"],
                 ["r_lip_corner"] = ["FACIAL_R_LipCorner"],
+                ["c_lip_upper_mid"] = ["FACIAL_C_MouthUpper"],
+                ["c_lip_lower_mid"] = ["FACIAL_C_MouthLower", "FACIAL_C_LowerLipRotation"],
+                ["l_lip_upper_outer"] = ["FACIAL_L_LipUpperOuter"],
+                ["r_lip_upper_outer"] = ["FACIAL_R_LipUpperOuter"],
+                ["l_lip_lower_outer"] = ["FACIAL_L_LipLowerOuter"],
+                ["r_lip_lower_outer"] = ["FACIAL_R_LipLowerOuter"],
+                ["l_brow_mid"] = ["FACIAL_L_ForeheadMid", "FACIAL_L_ForeheadIn"],
+                ["r_brow_mid"] = ["FACIAL_R_ForeheadMid", "FACIAL_R_ForeheadIn"],
+                ["l_brow_outer"] = ["FACIAL_L_ForeheadOut"],
+                ["r_brow_outer"] = ["FACIAL_R_ForeheadOut"],
+                ["c_brow_mid"] = ["FACIAL_C_Forehead"],
+                ["l_cheek_inner"] = ["FACIAL_L_CheekInner"],
+                ["r_cheek_inner"] = ["FACIAL_R_CheekInner"],
             };
 
             float fps = seq.FramesPerSecond > 1.0f ? seq.FramesPerSecond : 30.0f;
             int numFrames = Math.Max(1, seq.NumFrames);
             float maxIdleDur = MathF.Min(seq.AnimEndTime > 0.1f ? seq.AnimEndTime : numFrames / fps, 16.0f);
-            // Sample at ~15 fps to keep GLB compact while butter-smooth under slerp interpolation
             int step = Math.Max(1, (int)MathF.Round(fps / 15.0f));
+
+            // Resolve active facial idle FloatCurves (either embedded in body idle or DefaultFaceIdle_Frontend_Add!)
+            var idleOwnCurves = ExtractSequenceFloatCurves(idleAnim, out _);
+            bool ownHasFace = idleOwnCurves.Any(kv =>
+                (kv.Key.Contains("blink", StringComparison.OrdinalIgnoreCase)
+                 || kv.Key.Contains("smile", StringComparison.OrdinalIgnoreCase)
+                 || kv.Key.Contains("brow", StringComparison.OrdinalIgnoreCase))
+                && kv.Value.Count > 0
+                && kv.Value.Max(k => MathF.Abs(k.Value)) > 0.08f);
+            var activeFaceCurves = ownHasFace ? idleOwnCurves : fallbackFaceCurves;
+            float activeFaceLoopDur = ownHasFace ? 0f : fallbackFaceLoopDur;
+
+            var sampleTimes = new List<(int Frame, float TimeSec)>();
+            for (int f = 0; f < numFrames; f += step)
+            {
+                float tSec = f / fps;
+                if (tSec > maxIdleDur + 0.001f) break;
+                sampleTimes.Add((f, tSec));
+            }
+            if (sampleTimes.Count == 0) sampleTimes.Add((0, 0f));
+
+            Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)>[]? poseDeltasPerFrame = null;
+            var poseDrivenBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (poseAsset is not null && activeFaceCurves is { Count: > 0 })
+            {
+                poseDeltasPerFrame = new Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)>[sampleTimes.Count];
+                for (int si = 0; si < sampleTimes.Count; si++)
+                {
+                    var dMap = EvaluatePoseAssetAtTime(poseAsset, activeFaceCurves, sampleTimes[si].TimeSec, activeFaceLoopDur);
+                    poseDeltasPerFrame[si] = dMap;
+                    foreach (var k in dMap.Keys) poseDrivenBones.Add(k);
+                }
+            }
+
+            var animatedTargetNodes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int b = 0; b < boneCount; b++)
             {
                 var track = seq.Tracks[b];
-                if (!track.HasKeys()) continue;
-
                 var bName = boneInfos[b].Name.Text;
                 bool isBody = IsSafeLobbyIdleBodyBone(bName);
                 bool isFace = !isBody && IsFacialBoneName(bName);
-                if (!isBody && !isFace) continue;
+                bool hasPose = poseDrivenBones.Contains(bName);
+                if (!isBody && !isFace && !hasPose) continue;
+                if (!track.HasKeys() && !hasPose) continue;
 
                 NodeBuilder? targetNode = null;
+                bool matchedExact = false;
                 if (sharedBones.TryGetValue(bName, out var exactNode))
                 {
                     targetNode = exactNode;
+                    matchedExact = true;
                 }
-                else if (isFace && facialAliases.TryGetValue(bName, out var aliases))
+                else if ((isFace || hasPose) && facialAliases.TryGetValue(bName, out var aliases))
                 {
                     foreach (var al in aliases)
                     {
@@ -3762,6 +5519,7 @@ public static class Program
                     }
                 }
                 if (targetNode is null) continue;
+                if (!animatedTargetNodes.Add(targetNode.Name)) continue;
 
                 var basePose = bonePoses[b];
                 var srcRestQ = ToGltfQuaternion(basePose.Rotation);
@@ -3771,11 +5529,12 @@ public static class Program
                 var qAlign = Quaternion.Normalize(Quaternion.Inverse(tgtWorldRest) * srcWorldRest[b]);
                 var qAlignInv = Quaternion.Inverse(qAlign);
 
-                var rotCurve = track.KeyQuat.Length > 0 ? targetNode.UseRotation(clipName) : null;
+                var rotCurve = (track.KeyQuat.Length > 0 || hasPose) ? targetNode.UseRotation(clipName) : null;
                 bool isPelvis = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase);
-                var posCurve = (isPelvis && track.KeyPos.Length > 0) ? targetNode.UseTranslation(clipName) : null;
+                bool allowFacePos = hasPose && matchedExact;
+                var posCurve = ((isPelvis && track.KeyPos.Length > 0) || allowFacePos) ? targetNode.UseTranslation(clipName) : null;
                 var srcPelvisRestPos = (Vector3)Gltf.SwapYZ(basePose.Translation * UnitScale);
-                var tgtPelvisRestPos = targetNode.LocalTransform.Translation;
+                var tgtRestPos = targetNode.LocalTransform.Translation;
 
                 // Optional parallel mirror curves (Hello Neighbor arm chains)
                 var mirrorTargets = new List<(NodeBuilder Node, Quaternion TgtRest, SharpGLTF.Animations.CurveBuilder<Quaternion> Curve, Quaternion? Prev)>();
@@ -3791,26 +5550,45 @@ public static class Program
                 }
 
                 Quaternion? prevQ = null;
-                for (int f = 0; f < numFrames; f += step)
+                for (int si = 0; si < sampleTimes.Count; si++)
                 {
-                    float tSec = f / fps;
-                    if (tSec > maxIdleDur + 0.001f) break;
-
+                    var (f, tSec) = sampleTimes[si];
                     var q = basePose.Rotation;
                     var p = basePose.Translation;
                     var s = basePose.Scale3D;
-                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+                    if (track.HasKeys())
+                        track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                    FQuat poseDQ = FQuat.Identity;
+                    FVector poseDP = FVector.ZeroVector;
+                    bool hasFramePose = false;
+                    if (hasPose && poseDeltasPerFrame is not null
+                        && poseDeltasPerFrame[si].TryGetValue(bName, out var pd))
+                    {
+                        hasFramePose = true;
+                        poseDQ = pd.DeltaRot;
+                        poseDP = pd.DeltaPos;
+                    }
 
                     if (rotCurve is not null)
                     {
                         var gq = ToGltfQuaternion(q);
                         Quaternion outQ;
-                        if (isFace)
+                        if (isFace || hasPose)
                         {
-                            // Safe world-aligned delta retargeting (zero shredding on stylized faces!)
-                            var qDelta = ClampQuaternionAngle(Quaternion.Normalize(srcRestQInv * gq), 40f * MathF.PI / 180f);
+                            // Compose PoseAsset facial delta cleanly in glTF space!
+                            var qDelta = track.HasKeys()
+                                ? ClampQuaternionAngle(Quaternion.Normalize(srcRestQInv * gq), 35f * MathF.PI / 180f)
+                                : Quaternion.Identity;
                             var alignedDelta = Quaternion.Normalize(qAlign * qDelta * qAlignInv);
                             outQ = Quaternion.Normalize(tgtRestQ * alignedDelta);
+                            if (hasFramePose)
+                            {
+                                var gPoseDQ = ClampQuaternionAngle(ToGltfQuaternion(poseDQ), 42f * MathF.PI / 180f);
+                                if (!matchedExact)
+                                    gPoseDQ = AlignPoseDeltaToTargetParent(gPoseDQ, bName, targetNode, poseAsset);
+                                outQ = Quaternion.Normalize(gPoseDQ * outQ);
+                            }
                         }
                         else
                         {
@@ -3836,12 +5614,85 @@ public static class Program
 
                     if (posCurve is not null)
                     {
-                        var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
-                        if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                        if (isPelvis)
                         {
-                            var delta = (gp - srcPelvisRestPos) * hipScale;
-                            posCurve.SetPoint(tSec, tgtPelvisRestPos + delta);
+                            var gp = (Vector3)Gltf.SwapYZ(p * UnitScale);
+                            if (float.IsFinite(gp.X) && float.IsFinite(gp.Y) && float.IsFinite(gp.Z))
+                            {
+                                var delta = (gp - srcPelvisRestPos) * hipScale;
+                                posCurve.SetPoint(tSec, tgtRestPos + delta);
+                            }
                         }
+                        else if (allowFacePos)
+                        {
+                            var gPoseDP = (Vector3)Gltf.SwapYZ(poseDP * UnitScale);
+                            if (gPoseDP.Length() > 0.045f) gPoseDP = Vector3.Normalize(gPoseDP) * 0.045f;
+                            if (float.IsFinite(gPoseDP.X) && float.IsFinite(gPoseDP.Y) && float.IsFinite(gPoseDP.Z))
+                                posCurve.SetPoint(tSec, tgtRestPos + gPoseDP);
+                            else
+                                posCurve.SetPoint(tSec, tgtRestPos);
+                        }
+                    }
+                }
+            }
+
+            // Emit PoseAsset facial idle animations for any facial bones NOT present in the body idle's skeleton tracks
+            // (crucial because Female_Commando_Idle_01 / Male_commando_Idle_1 omit eyelid/eye/jaw tracks on many heads!)
+            if (poseDeltasPerFrame is not null && poseDrivenBones.Count > 0)
+            {
+                foreach (var pBone in poseDrivenBones)
+                {
+                    NodeBuilder? targetNode = null;
+                    bool matchedExact = false;
+                    if (sharedBones.TryGetValue(pBone, out var exNode))
+                    {
+                        targetNode = exNode;
+                        matchedExact = true;
+                    }
+                    else if (facialAliases.TryGetValue(pBone, out var aliases))
+                    {
+                        foreach (var al in aliases)
+                        {
+                            if (sharedBones.TryGetValue(al, out var alNode))
+                            {
+                                targetNode = alNode;
+                                break;
+                            }
+                        }
+                    }
+                    if (targetNode is null) continue;
+                    if (!animatedTargetNodes.Add(targetNode.Name)) continue;
+
+                    var tgtRestQ = Quaternion.Normalize(targetNode.LocalTransform.Rotation);
+                    var tgtRestP = targetNode.LocalTransform.Translation;
+                    var rotCurve = targetNode.UseRotation(clipName);
+                    var posCurve = matchedExact ? targetNode.UseTranslation(clipName) : null;
+                    Quaternion? prevQ = null;
+
+                    for (int si = 0; si < sampleTimes.Count; si++)
+                    {
+                        float tSec = sampleTimes[si].TimeSec;
+                        Quaternion outQ = tgtRestQ;
+                        Vector3 outP = tgtRestP;
+                        if (poseDeltasPerFrame[si].TryGetValue(pBone, out var pd))
+                        {
+                            var gDQ = ClampQuaternionAngle(ToGltfQuaternion(pd.DeltaRot), 42f * MathF.PI / 180f);
+                            if (!matchedExact)
+                                gDQ = AlignPoseDeltaToTargetParent(gDQ, pBone, targetNode, poseAsset);
+                            outQ = Quaternion.Normalize(gDQ * tgtRestQ);
+                            if (posCurve is not null)
+                            {
+                                var gDP = (Vector3)Gltf.SwapYZ(pd.DeltaPos * UnitScale);
+                                if (gDP.Length() > 0.045f) gDP = Vector3.Normalize(gDP) * 0.045f;
+                                if (float.IsFinite(gDP.X) && float.IsFinite(gDP.Y) && float.IsFinite(gDP.Z))
+                                    outP = tgtRestP + gDP;
+                            }
+                        }
+                        if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, outQ) < 0f)
+                            outQ = new Quaternion(-outQ.X, -outQ.Y, -outQ.Z, -outQ.W);
+                        prevQ = outQ;
+                        rotCurve.SetPoint(tSec, outQ);
+                        posCurve?.SetPoint(tSec, outP);
                     }
                 }
             }
@@ -4477,7 +6328,6 @@ public static class Program
         }
         catch { }
     }
-
     private static int DetectFlipbookGridSize(Image<Rgba32> img, int defaultSize)
     {
         int w = img.Width;
@@ -4917,7 +6767,6 @@ public static class Program
         }
         catch { }
     }
-
     private static void ApplyMaterialParamPatch(
         MaterialBuilder builder,
         UMaterialInterface? rawMat,
@@ -5251,7 +7100,8 @@ public static class Program
         MaterialBuilder matBuilder,
         MeshLodDto<TVertex> lod,
         MeshSectionDto section,
-        ExportOptions options) where TVertex : struct, IMeshVertex
+        ExportOptions options,
+        Action<string, byte[]>? onDilatedEyeBaked = null) where TVertex : struct, IMeshVertex
     {
         if (sectionRawMat is not UMaterialInstanceConstant) return;
         var matNameLower = sectionRawMat.Name.ToLowerInvariant();
@@ -5447,6 +7297,82 @@ public static class Program
                     matBuilder.WithBaseColor(Vector4.One);
                     matBuilder.WithChannelImage(KnownChannel.BaseColor, bakedImg);
                     matBuilder.WithMetallicRoughness(0.0f, 0.08f);
+
+                    // Also bake giant dilated puppy-eye texture (for companions with dynamic pupil_size emote curves like Puss in Boots!)
+                    if (onDilatedEyeBaked is not null)
+                    {
+                        const int dilSize = 512;
+                        using var dilImg = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(
+                            dilSize,
+                            dilSize,
+                            new SixLabors.ImageSharp.PixelFormats.Rgba32(
+                                (byte)Math.Clamp(scleraCol.X * 255f, 0f, 255f),
+                                (byte)Math.Clamp(scleraCol.Y * 255f, 0f, 255f),
+                                (byte)Math.Clamp(scleraCol.Z * 255f, 0f, 255f),
+                                255
+                            )
+                        );
+                        float dilPupilRad = irisRad * 0.87f;
+                        foreach (var (iu0, iu1, iv0, iv1) in islands)
+                        {
+                            float cu = 0.5f * (iu0 + iu1);
+                            float cv = 0.5f * (iv0 + iv1);
+                            float hu = MathF.Max(0.5f * (iu1 - iu0), 0.01f);
+                            float hv = MathF.Max(0.5f * (iv1 - iv0), 0.01f);
+                            int x0 = Math.Clamp((int)MathF.Floor(iu0 * dilSize) - 2, 0, dilSize - 1);
+                            int x1 = Math.Clamp((int)MathF.Ceiling(iu1 * dilSize) + 2, 0, dilSize - 1);
+                            int y0 = Math.Clamp((int)MathF.Floor(iv0 * dilSize) - 2, 0, dilSize - 1);
+                            int y1 = Math.Clamp((int)MathF.Ceiling(iv1 * dilSize) + 2, 0, dilSize - 1);
+
+                            for (int py = y0; py <= y1; py++)
+                            {
+                                float lv = (((py + 0.5f) / dilSize) - cv) / hv;
+                                for (int px = x0; px <= x1; px++)
+                                {
+                                    float lu = (((px + 0.5f) / dilSize) - cu) / hu;
+                                    float r = MathF.Sqrt(lu * lu + lv * lv);
+                                    var col = scleraCol;
+                                    if (r < irisRad)
+                                    {
+                                        float rNorm = r / irisRad;
+                                        var irisCol = Vector3.Lerp(irisPri * 0.65f, irisSec, Math.Clamp(1f - rNorm, 0f, 1f));
+                                        float edgeAlpha = Math.Clamp((irisRad - r) / (irisRad * 0.08f), 0f, 1f);
+                                        col = Vector3.Lerp(col, irisCol, edgeAlpha);
+
+                                        // Giant round glossy dilated pupil filling ~87% of iris!
+                                        float pDist = r / dilPupilRad;
+                                        if (pDist < 1.05f)
+                                        {
+                                            float pMask = Math.Clamp((1.05f - pDist) / 0.14f, 0f, 1f);
+                                            col = Vector3.Lerp(col, pupilCol, pMask);
+                                        }
+                                    }
+                                    // Extra-bright DreamWorks puppy-eye specular catchlights!
+                                    float h1 = MathF.Sqrt((lu + irisRad * 0.30f) * (lu + irisRad * 0.30f) + (lv + irisRad * 0.30f) * (lv + irisRad * 0.30f));
+                                    if (h1 < irisRad * 0.25f)
+                                    {
+                                        float hm = Math.Clamp((irisRad * 0.25f - h1) / (irisRad * 0.08f), 0f, 1f);
+                                        col = Vector3.Lerp(col, Vector3.One, hm * 0.96f);
+                                    }
+                                    float h2 = MathF.Sqrt((lu - irisRad * 0.24f) * (lu - irisRad * 0.24f) + (lv - irisRad * 0.26f) * (lv - irisRad * 0.26f));
+                                    if (h2 < irisRad * 0.12f)
+                                    {
+                                        float hm2 = Math.Clamp((irisRad * 0.12f - h2) / (irisRad * 0.05f), 0f, 1f);
+                                        col = Vector3.Lerp(col, Vector3.One, hm2 * 0.80f);
+                                    }
+                                    dilImg[px, py] = new SixLabors.ImageSharp.PixelFormats.Rgba32(
+                                        (byte)Math.Clamp(col.X * 255f, 0f, 255f),
+                                        (byte)Math.Clamp(col.Y * 255f, 0f, 255f),
+                                        (byte)Math.Clamp(col.Z * 255f, 0f, 255f),
+                                        255
+                                    );
+                                }
+                            }
+                        }
+                        using var dms = new MemoryStream();
+                        SixLabors.ImageSharp.ImageExtensions.SaveAsPng(dilImg, dms);
+                        onDilatedEyeBaked(matBuilder.Name, dms.ToArray());
+                    }
                 }
                 finally
                 {
@@ -5577,7 +7503,8 @@ public static class Program
         ExportSession session,
         GltfMaterialFormat materialFormat,
         Dictionary<string, MaterialBuilder> materialCache,
-        bool isSkinned) where TVertex : struct, IMeshVertex
+        bool isSkinned,
+        Action<string, byte[]>? onDilatedEyeBaked = null) where TVertex : struct, IMeshVertex
     {
         FColor[]? colors = lod.VertexColors is { Length: > 0 } ? lod.VertexColors[0].Colors : null;
         var uvCount = 1 + lod.ExtraUvs.Length;
@@ -5632,7 +7559,7 @@ public static class Program
             // MI_SK_Eyes_Base_V1, MI_PolarBlind_Eyes, M_AutoMeow_Eyes) so pets never have white/blank eyes!
             if (isSkinned && sectionRawMat is not null)
             {
-                TryBakeCompanionEyeMaterial(sectionRawMat, mat, lod, section, options);
+                TryBakeCompanionEyeMaterial(sectionRawMat, mat, lod, section, options, onDilatedEyeBaked);
             }
 
             // Read UE5 Hide Element 01..06 vertex-color filter (both base material params and
@@ -5882,7 +7809,8 @@ public static class Program
         UAnimationAsset animAsset,
         string clipName,
         string outputGlbPath,
-        List<ResolvedMeshPart>? extraToyProps = null)
+        List<ResolvedMeshPart>? extraToyProps = null,
+        PoseAssetData? baseEmotePoseAsset = null)
     {
         var (animSet, animDiag) = ConvertAnimsResilient(animAsset);
         if (animSet.Sequences.Count == 0)
@@ -5976,9 +7904,12 @@ public static class Program
         // Build USkeleton Sockets lookup (maps socket name -> BoneName + relative transform)
         var socketMap = BuildSocketLookup(animSet.Skeleton);
 
+        // Pre-evaluate Emote facial FloatCurves (`l_blink_pose`, `l_smile_pose`, `jaw_open_pose`, `ctrl_expressions_*`, etc.)
+        // directly via Fortnite's Base Head UPoseAsset so they compose cleanly ON TOP OF any static/animated facial bone tracks!
+        var emoteFloatCurves = ExtractSequenceFloatCurves(animAsset, out _);
+
         // Stitch all montage segments sequentially along time with strict monotonic timestamps,
-        // quaternion hemisphere continuity, and facial-bone channel filtering so stylized skins
-        // (Kung Fu Panda, Hello Neighbor, etc.) never suffer facial/geometry explosions!
+        // quaternion hemisphere continuity, and full UPoseAsset facial curve baking!
         float totalDuration = 0f;
         float cursorTime = 0f;
         var lastRotTime = new float[boneCount];
@@ -6008,11 +7939,13 @@ public static class Program
                 if (IsBlockedEmoteAnimBoneName(bName)) continue;
 
                 var track = seq.Tracks[b];
-                if (!track.HasKeys()) continue;
+                bool isFaceBone = IsFacialBoneName(bName);
+                bool hasPoseForBone = isFaceBone && baseEmotePoseAsset is not null && emoteFloatCurves.Count > 0;
+                if (!track.HasKeys() && !hasPoseForBone) continue;
 
                 var basePose = bonePoses[b];
-                var rotCurve = track.KeyQuat.Length > 0 ? node.UseRotation(clipName) : null;
-                var posCurve = track.KeyPos.Length > 0 ? node.UseTranslation(clipName) : null;
+                var rotCurve = (track.KeyQuat.Length > 0 || hasPoseForBone) ? node.UseRotation(clipName) : null;
+                var posCurve = (track.KeyPos.Length > 0 || hasPoseForBone) ? node.UseTranslation(clipName) : null;
 
                 for (int f = 0; f < numFrames; f += step)
                 {
@@ -6023,7 +7956,19 @@ public static class Program
                     var q = basePose.Rotation;
                     var p = basePose.Translation;
                     var s = basePose.Scale3D;
-                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+                    if (track.HasKeys())
+                        track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+
+                    if (hasPoseForBone)
+                    {
+                        var framePoseMap = EvaluatePoseAssetAtTime(baseEmotePoseAsset!, emoteFloatCurves, timeSec);
+                        if (framePoseMap.TryGetValue(bName, out var pd))
+                        {
+                            q = pd.DeltaRot * q;
+                            q.Normalize();
+                            p = p + pd.DeltaPos;
+                        }
+                    }
 
                     if (rotCurve is not null && timeSec > lastRotTime[b] + 0.0005f)
                     {
@@ -6116,6 +8061,97 @@ public static class Program
                     }
                 }
                 fCursor = segStart + segLen;
+            }
+        }
+
+        // Serialize compact `faceCurves` into `emoteMetadata` AND bake any remaining PoseAsset facial bones
+        // that were absent from `seq.Tracks` onto the Emote skeleton!
+        var faceCurvesJson = new JsonObject();
+        if (emoteFloatCurves.Count > 0 && totalDuration > 0.05f)
+        {
+            foreach (var kv in emoteFloatCurves)
+            {
+                var cn = kv.Key;
+                if (cn.Contains("backpack", StringComparison.OrdinalIgnoreCase)
+                    || cn.Equals("mask_geo", StringComparison.OrdinalIgnoreCase)
+                    || cn.Equals("bypass_poseasset", StringComparison.OrdinalIgnoreCase)
+                    || cn.Equals("isemote", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (kv.Value.Count == 0) continue;
+                float maxAbs = kv.Value.Max(k => MathF.Abs(k.Value));
+                if (maxAbs < 0.015f) continue;
+
+                var cArr = new JsonArray();
+                float sampleDt = 1f / 15f;
+                for (float ts = 0f; ts <= totalDuration + 0.001f; ts += sampleDt)
+                {
+                    float v = SampleFloatCurve(kv.Value, ts);
+                    cArr.Add(MathF.Round(v, 3));
+                }
+                if (cArr.Count > 0)
+                    faceCurvesJson[cn.ToLowerInvariant()] = cArr;
+            }
+
+            if (baseEmotePoseAsset is not null && faceCurvesJson.Count > 0)
+            {
+                float sampleDt = 1f / 15f;
+                var evalTimes = new List<float>();
+                for (float ts = 0f; ts <= totalDuration + 0.001f; ts += sampleDt)
+                    evalTimes.Add(ts);
+
+                var poseFrames = new Dictionary<string, (FQuat DeltaRot, FVector DeltaPos)>[evalTimes.Count];
+                var poseBones = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                for (int fi = 0; fi < evalTimes.Count; fi++)
+                {
+                    var dMap = EvaluatePoseAssetAtTime(baseEmotePoseAsset, emoteFloatCurves, evalTimes[fi]);
+                    poseFrames[fi] = dMap;
+                    foreach (var bn in dMap.Keys) poseBones.Add(bn);
+                }
+
+                // Map bone name -> index in boneNodes
+                var boneIdxByName = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                for (int bi = 0; bi < boneCount; bi++)
+                {
+                    boneIdxByName.TryAdd(boneInfos[bi].Name.Text, bi);
+                }
+
+                foreach (var pBone in poseBones)
+                {
+                    if (!boneIdxByName.TryGetValue(pBone, out int bi)) continue;
+                    var node = boneNodes[bi];
+                    if (node is null) continue;
+                    // Only write PoseAsset-baked curves for facial bones that didn't already get heavy direct track keys
+                    if (lastRotTime[bi] >= 0f && lastPosTime[bi] >= 0f) continue;
+
+                    var baseQ = ToGltfQuaternion(bonePoses[bi].Rotation);
+                    var baseP = (Vector3)Gltf.SwapYZ(bonePoses[bi].Translation * UnitScale);
+                    var rCurve = lastRotTime[bi] < 0f ? node.UseRotation(clipName) : null;
+                    var pCurve = lastPosTime[bi] < 0f ? node.UseTranslation(clipName) : null;
+                    Quaternion? prevQ = null;
+
+                    for (int fi = 0; fi < evalTimes.Count; fi++)
+                    {
+                        float ts = evalTimes[fi];
+                        Quaternion outQ = baseQ;
+                        Vector3 outP = baseP;
+                        if (poseFrames[fi].TryGetValue(pBone, out var pd))
+                        {
+                            var gDQ = ToGltfQuaternion(pd.DeltaRot);
+                            outQ = Quaternion.Normalize(gDQ * baseQ);
+                            var gDP = (Vector3)Gltf.SwapYZ(pd.DeltaPos * UnitScale);
+                            if (float.IsFinite(gDP.X) && float.IsFinite(gDP.Y) && float.IsFinite(gDP.Z))
+                                outP = baseP + gDP;
+                        }
+                        if (rCurve is not null)
+                        {
+                            if (prevQ.HasValue && Quaternion.Dot(prevQ.Value, outQ) < 0f)
+                                outQ = new Quaternion(-outQ.X, -outQ.Y, -outQ.Z, -outQ.W);
+                            prevQ = outQ;
+                            rCurve.SetPoint(ts, outQ);
+                        }
+                        pCurve?.SetPoint(ts, outP);
+                    }
+                }
             }
         }
 
@@ -6560,16 +8596,22 @@ public static class Program
             }
         }
 
-        // Embed emote props & VFX timeline metadata inside glTF scene.extras so Three.js reads it automatically
+        // Embed emote props, VFX, & facial FloatCurves timeline metadata inside glTF scene.extras
+        var emoteMetaObj = new JsonObject
+        {
+            ["version"] = 2,
+            ["duration"] = MathF.Round(totalDuration, 3),
+            ["props"] = propsMeta,
+            ["vfx"] = vfxMeta
+        };
+        if (faceCurvesJson.Count > 0)
+        {
+            emoteMetaObj["faceCurveFps"] = 15;
+            emoteMetaObj["faceCurves"] = faceCurvesJson;
+        }
         sceneBuilder.Extras = new JsonObject
         {
-            ["emoteMetadata"] = new JsonObject
-            {
-                ["version"] = 2,
-                ["duration"] = MathF.Round(totalDuration, 3),
-                ["props"] = propsMeta,
-                ["vfx"] = vfxMeta
-            }
+            ["emoteMetadata"] = emoteMetaObj
         };
 
         var model = sceneBuilder.ToGltf2();
@@ -6824,6 +8866,8 @@ public static class Program
         });
 
         var exportedRecords = new List<ExportedAudioRecord>();
+        bool isCompanionAudio = rootObj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
+        int maxExportTracks = isCompanionAudio ? 12 : 8;
         int idx = 0;
         foreach (var item in discovered)
         {
@@ -6884,7 +8928,7 @@ public static class Program
                     new FileInfo(finalPath).Length
                 ));
                 idx++;
-                if (idx >= 8) break;
+                if (idx >= maxExportTracks) break;
             }
             catch
             {
@@ -6960,6 +9004,8 @@ public static class Program
 
     private static int SoundSortRank(DiscoveredSoundWave s)
     {
+        if (s.Role == "companion_emote") return 0;
+        if (s.Role == "companion_voice") return 1;
         var n = s.Wave.Name.ToLowerInvariant();
         if (n.Contains("_intro") || n.EndsWith("_start") || n.Contains("_start_") || n.EndsWith("_in") || n.Contains("_in_")) return 0;
         if (n.Contains("_loop") || n.EndsWith("_lp") || n.Contains("_lp_") || s.Role == "music") return 1;
@@ -6972,6 +9018,30 @@ public static class Program
     private static string FormatSpanishSoundLabel(string waveName, string role, string fallbackLabel)
     {
         var n = waveName.ToLowerInvariant();
+        if (role == "companion_emote")
+        {
+            return n.Contains("music") ? "Música del gesto" : "Gesto de compañero";
+        }
+        if (role == "companion_voice")
+        {
+            if (n.Contains("happy") || n.Contains("joy") || n.Contains("cheer")) return "Voz: Feliz";
+            if (n.Contains("excited") || n.Contains("hype") || n.Contains("celebrate")) return "Voz: Emocionado";
+            if (n.Contains("laugh") || n.Contains("giggle") || n.Contains("chuckle")) return "Voz: Risa";
+            if (n.Contains("curious") || n.Contains("question") || n.Contains("inspect")) return "Voz: Curioso";
+            if (n.Contains("interact") || n.Contains("greet") || n.Contains("hello") || n.Contains("pet")) return "Voz: Saludo";
+            if (n.Contains("emotereact") || n.Contains("react")) return "Voz: Reacción";
+            if (n.Contains("content") || n.Contains("purr") || n.Contains("calm")) return "Voz: Contento";
+            if (n.Contains("startled") || n.Contains("surprise") || n.Contains("shock")) return "Voz: Sorprendido";
+            if (n.Contains("angry") || n.Contains("mad") || n.Contains("growl")) return "Voz: Enfadado";
+            if (n.Contains("worried") || n.Contains("scared") || n.Contains("sad") || n.Contains("whine")) return "Voz: Preocupado";
+            if (n.Contains("bored") || n.Contains("yawn") || n.Contains("sleep")) return "Voz: Aburrido";
+            if (n.Contains("bark") || n.Contains("woof")) return "Voz: Ladrido";
+            if (n.Contains("meow")) return "Voz: Maullido";
+            if (n.Contains("roar")) return "Voz: Rugido";
+            if (n.Contains("chirp") || n.Contains("tweet")) return "Voz: Trino";
+            if (n.Contains("vocal") || n.Contains("_vo_")) return "Voz / Frase";
+            return fallbackLabel;
+        }
         if (role == "music") return "Música del lobby";
         if (role == "open") return "Despliegue";
         if (role == "close") return "Cierre";
@@ -7171,10 +9241,13 @@ public static class Program
         var results = new List<DiscoveredSoundWave>();
         var seenWavePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var visitedObjects = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var exportType = rootObj.ExportType;
+        int maxResults = exportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase) ? 18 : 12;
 
-        void AddSoundObject(UObject? soundObj, string role, string label, float startTime, bool looping, int depth = 0)
+        void AddSoundObject(UObject? soundObj, string role, string label, float startTime, bool looping, int depth = 0, int maxToAdd = 99)
         {
-            if (soundObj is null || depth > 5 || results.Count >= 12) return;
+            if (soundObj is null || depth > 5 || results.Count >= maxResults || maxToAdd <= 0) return;
+            int startCount = results.Count;
             var objKey = $"{soundObj.GetPathName()}@{role}";
             if (!visitedObjects.Add(objKey)) return;
 
@@ -7198,6 +9271,7 @@ public static class Program
                 {
                     foreach (var exp in cue.Owner.GetExports())
                     {
+                        if (results.Count - startCount >= maxToAdd || results.Count >= maxResults) break;
                         if (exp is USoundNodeWavePlayer wp)
                         {
                             USoundWave? loadedWave = null;
@@ -7211,7 +9285,7 @@ public static class Program
                             }
                             if (loadedWave is not null)
                             {
-                                AddSoundObject(loadedWave, role, label, startTime, looping, depth + 1);
+                                AddSoundObject(loadedWave, role, label, startTime, looping, depth + 1, maxToAdd - (results.Count - startCount));
                             }
                         }
                     }
@@ -7222,7 +9296,7 @@ public static class Program
             if (soundObj.Owner is not null)
             {
                 var pkg = soundObj.Owner;
-                for (int i = 0; i < pkg.ImportMapLength && results.Count < 12; i++)
+                for (int i = 0; i < pkg.ImportMapLength && results.Count < maxResults && (results.Count - startCount) < maxToAdd; i++)
                 {
                     try
                     {
@@ -7244,7 +9318,7 @@ public static class Program
                         {
                             if (loaded is USoundWave or USoundCue or UMetaUSoundSource)
                             {
-                                AddSoundObject(loaded, role, label, startTime, looping, depth + 1);
+                                AddSoundObject(loaded, role, label, startTime, looping, depth + 1, maxToAdd - (results.Count - startCount));
                             }
                         }
                     }
@@ -7253,7 +9327,8 @@ public static class Program
             }
 
             // Also walk all soft/hard sound properties on this object
-            ScanPropertiesForSounds(soundObj.Properties, role, label, startTime, looping, depth + 1);
+            if (results.Count - startCount < maxToAdd)
+                ScanPropertiesForSounds(soundObj.Properties, role, label, startTime, looping, depth + 1);
         }
 
         void ScanPropertiesForSounds(
@@ -7264,7 +9339,7 @@ public static class Program
             bool looping,
             int depth)
         {
-            if (props is null || depth > 5 || results.Count >= 12) return;
+            if (props is null || depth > 5 || results.Count >= maxResults) return;
             foreach (var p in props)
             {
                 var propName = p.Name.Text ?? "";
@@ -7283,7 +9358,7 @@ public static class Program
             bool looping,
             int depth)
         {
-            if (depth > 5 || results.Count >= 12) return;
+            if (depth > 5 || results.Count >= maxResults) return;
             if (val is FSoftObjectPath soft && !string.IsNullOrWhiteSpace(soft.AssetPathName.Text))
             {
                 var pathText = soft.AssetPathName.Text;
@@ -7385,8 +9460,6 @@ public static class Program
                 return ("loop", "Planeo");
             return (defaultRole, defaultLabel);
         }
-
-        var exportType = rootObj.ExportType;
 
         // 1. Music Pack -> FrontEndLobbyMusic (plus UE5 DataList scan)
         if (exportType.Contains("MusicPack", StringComparison.OrdinalIgnoreCase))
@@ -7573,6 +9646,252 @@ public static class Program
             ScanPropertiesForSounds(petSoundDef.Properties, "pet_sfx", "Sonido de mascota", 0f, false, 0);
         }
 
+        // 4c. Standalone Companions / Sidekicks (CosmeticCompanionItemDefinition)
+        // Extracts BOTH:
+        //   (a) Companion Emote music/foley ("companion_emote") for synchronized Gesto de compañero playback
+        //   (b) Diverse genuine Fortnite Voice Lines / Pet Sounds ("companion_voice"), preferring Spanish L10N
+        //       (es -> es-419 -> base non-L10N animal/default VO -> en) and skipping unrelated languages.
+        if (exportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase))
+        {
+            var stem = ExtractCosmeticStem(rootObj.Name);
+            var stemLower = stem.ToLowerInvariant();
+
+            static int GetL10nTier(string lowerPath)
+            {
+                int idx = lowerPath.IndexOf("/l10n/", StringComparison.Ordinal);
+                if (idx < 0) return 2; // Base non-L10N (animal vocalizations or default English)
+                int start = idx + 6;
+                int slash = lowerPath.IndexOf('/', start);
+                var lang = slash > start ? lowerPath[start..slash] : lowerPath[start..];
+                return lang switch
+                {
+                    "es" => 0,
+                    "es-419" => 1,
+                    "en" => 3,
+                    _ => 99
+                };
+            }
+
+            static string VoiceEmotionBucket(string lowerName)
+            {
+                if (lowerName.Contains("happy") || lowerName.Contains("joy") || lowerName.Contains("cheer")) return "happy";
+                if (lowerName.Contains("excited") || lowerName.Contains("hype") || lowerName.Contains("celebrate")) return "excited";
+                if (lowerName.Contains("laugh") || lowerName.Contains("giggle") || lowerName.Contains("chuckle")) return "laugh";
+                if (lowerName.Contains("interact") || lowerName.Contains("greet") || lowerName.Contains("hello") || lowerName.Contains("pet")) return "interact";
+                if (lowerName.Contains("emotereact") || lowerName.Contains("react")) return "react";
+                if (lowerName.Contains("curious") || lowerName.Contains("question") || lowerName.Contains("inspect")) return "curious";
+                if (lowerName.Contains("content") || lowerName.Contains("purr") || lowerName.Contains("calm")) return "content";
+                if (lowerName.Contains("startled") || lowerName.Contains("surprise") || lowerName.Contains("shock")) return "startled";
+                if (lowerName.Contains("angry") || lowerName.Contains("mad") || lowerName.Contains("growl")) return "angry";
+                if (lowerName.Contains("worried") || lowerName.Contains("scared") || lowerName.Contains("sad") || lowerName.Contains("whine")) return "worried";
+                if (lowerName.Contains("bored") || lowerName.Contains("yawn") || lowerName.Contains("sleep")) return "bored";
+                if (lowerName.Contains("bark") || lowerName.Contains("woof")) return "bark";
+                if (lowerName.Contains("meow")) return "meow";
+                return "other";
+            }
+
+            var emoteCandidates = new List<(string PkgPath, int Prio)>();
+            var voiceWaveCandidates = new List<(string PkgPath, int L10nTier, string Bucket, int Prio)>();
+            var voiceLibCandidates = new List<(string PkgPath, int L10nTier, int Prio)>();
+
+            if (!string.IsNullOrWhiteSpace(stem) && stem.Length >= 3)
+            {
+                foreach (var key in provider.Files.Keys)
+                {
+                    if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                    var norm = key.Replace('\\', '/');
+                    var lower = norm.ToLowerInvariant();
+                    if (!lower.Contains("cosmeticcompanions/content/")) continue;
+                    if (!lower.Contains("/audio/") && !lower.Contains("/sounds/") && !lower.Contains("/vo/")) continue;
+
+                    var fname = Path.GetFileNameWithoutExtension(lower);
+                    bool matchesStem = lower.Contains("/" + stemLower + "/")
+                        || fname.Contains("_" + stemLower + "_")
+                        || fname.EndsWith("_" + stemLower)
+                        || fname.StartsWith(stemLower + "_");
+                    if (!matchesStem) continue;
+
+                    int l10n = GetL10nTier(lower);
+                    if (l10n >= 99) continue; // Skip unrelated localizations (it, fr, de, ja, etc.)
+
+                    var pkgPath = norm[..^7];
+
+                    // Skip low-level movement foley (footsteps, swim, jump, land, slide, foliage)
+                    bool isFoleyNoise = lower.Contains("/footstep") || lower.Contains("/movement/")
+                        || lower.Contains("/locomotion/") || lower.Contains("/foliage/")
+                        || fname.Contains("footstep") || fname.Contains("_fs_")
+                        || fname.Contains("_step_") || fname.Contains("_land_")
+                        || fname.Contains("_jump_") || fname.Contains("_swim_");
+                    if (isFoleyNoise) continue;
+
+                    bool isEmoteAudio = (lower.Contains("/emote/") || (fname.Contains("emote") && !fname.Contains("emotereact")));
+                    if (isEmoteAudio)
+                    {
+                        if (fname.Contains("playersync")) continue;
+                        int ep = fname.Contains("music") ? 0
+                            : fname.StartsWith("ip_emote_") || fname.Contains("_emote_01") ? 1
+                            : fname.StartsWith("mss_") ? 2
+                            : fname.StartsWith("sl_") ? 3
+                            : 4;
+                        emoteCandidates.Add((pkgPath, ep * 10 + l10n));
+                        continue;
+                    }
+
+                    bool isVoWave = lower.Contains("/waves/") || fname.StartsWith("ip_vo_") || fname.StartsWith("vo_") || fname.Contains("_vo_");
+                    bool isVoContainer = fname.StartsWith("sl_") || fname.StartsWith("mss_") || fname.StartsWith("sc_") || fname.Contains("cue");
+                    if (isVoWave && !isVoContainer)
+                    {
+                        var bucket = VoiceEmotionBucket(fname);
+                        int bp = bucket switch
+                        {
+                            "happy" => 0,
+                            "excited" => 1,
+                            "interact" => 2,
+                            "laugh" => 3,
+                            "react" => 4,
+                            "curious" => 5,
+                            "content" => 6,
+                            "bark" or "meow" => 7,
+                            "startled" => 8,
+                            "angry" => 9,
+                            "worried" => 10,
+                            "bored" => 11,
+                            _ => 12
+                        };
+                        voiceWaveCandidates.Add((pkgPath, l10n, bucket, bp));
+                    }
+                    else
+                    {
+                        int lp = lower.Contains("/vo/") ? 0 : 5;
+                        if (fname.StartsWith("sl_")) lp += 1;
+                        else if (fname.StartsWith("mss_")) lp += 2;
+                        else lp += 3;
+                        voiceLibCandidates.Add((pkgPath, l10n, lp));
+                    }
+                }
+            }
+
+            // (a) Add up to 2 Companion Emote sound waves first
+            int emoteAdded = 0;
+            foreach (var (pkgPath, _) in emoteCandidates.OrderBy(x => x.Prio).Take(6))
+            {
+                int before = results.Count;
+                if (provider.TryLoadPackageObject(pkgPath, out var eObj) && eObj is not null)
+                {
+                    AddSoundObject(eObj, "companion_emote", "Gesto de compañero", 0f, false, maxToAdd: Math.Max(1, 2 - emoteAdded));
+                }
+                if (results.Count > before)
+                {
+                    emoteAdded += results.Count - before;
+                    if (emoteAdded >= 2) break;
+                }
+            }
+
+            // (b) Add up to 9 diverse Voice / Pet Sound waves (1 per emotion bucket first, best L10N tier)
+            int voiceAdded = 0;
+            if (voiceWaveCandidates.Count > 0)
+            {
+                int bestTier = voiceWaveCandidates.Min(x => x.L10nTier);
+                var tierWaves = voiceWaveCandidates
+                    .Where(x => x.L10nTier == bestTier)
+                    .OrderBy(x => x.Prio)
+                    .ThenBy(x => x.PkgPath, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+
+                // Pass 1: one representative per emotion bucket for rich variety
+                var usedBuckets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                var overflow = new List<string>();
+                foreach (var w in tierWaves)
+                {
+                    if (voiceAdded >= 9) break;
+                    if (w.Bucket != "other" && !usedBuckets.Add(w.Bucket))
+                    {
+                        overflow.Add(w.PkgPath);
+                        continue;
+                    }
+                    int before = results.Count;
+                    if (provider.TryLoadPackageObject(w.PkgPath, out var vObj) && vObj is not null)
+                    {
+                        AddSoundObject(vObj, "companion_voice", "Voz / Sonido", 0f, false);
+                    }
+                    if (results.Count > before) voiceAdded += results.Count - before;
+                }
+
+                // Pass 2: fill up to 6 voice lines from overflow if pet had few distinct emotion buckets
+                foreach (var pkgPath in overflow)
+                {
+                    if (voiceAdded >= 6) break;
+                    int before = results.Count;
+                    if (provider.TryLoadPackageObject(pkgPath, out var vObj) && vObj is not null)
+                    {
+                        AddSoundObject(vObj, "companion_voice", "Voz / Sonido", 0f, false);
+                    }
+                    if (results.Count > before) voiceAdded += results.Count - before;
+                }
+            }
+
+            // (c) If direct waves yielded < 3 voices, walk VO SoundLibraries / MetaSounds & rootObj.CosmeticSoundLibraries
+            // Cap each single MSS/SL container to 1-2 waves so every emotion category (Happy, Excited, Curious, React, Angry)
+            // gets represented instead of one Happy MetaSoundSource filling all slots!
+            if (voiceAdded < 3)
+            {
+                foreach (var (pkgPath, _, _) in voiceLibCandidates.OrderBy(x => x.L10nTier).ThenBy(x => x.Prio).Take(14))
+                {
+                    if (voiceAdded >= 9 || results.Count >= maxResults) break;
+                    int before = results.Count;
+                    if (provider.TryLoadPackageObject(pkgPath, out var libObj) && libObj is not null)
+                    {
+                        var isLib = Path.GetFileNameWithoutExtension(pkgPath).StartsWith("sl_", StringComparison.OrdinalIgnoreCase);
+                        AddSoundObject(libObj, "companion_voice", "Voz / Sonido", 0f, false, maxToAdd: isLib ? 6 : 2);
+                    }
+                    if (results.Count > before) voiceAdded += results.Count - before;
+                }
+            }
+
+            if (voiceAdded < 2)
+            {
+                foreach (var libObj in LoadObjectArray(rootObj, "CosmeticSoundLibraries"))
+                {
+                    if (results.Count >= maxResults) break;
+                    var isEmoteLib = libObj.Name.Contains("Emote", StringComparison.OrdinalIgnoreCase);
+                    AddSoundObject(
+                        libObj,
+                        isEmoteLib ? "companion_emote" : "companion_voice",
+                        isEmoteLib ? "Gesto de compañero" : "Voz / Sonido",
+                        0f,
+                        false
+                    );
+                }
+            }
+
+            // (d) Last resort for Emote audio: inspect Sound Notifies on the resolved CompanionEmote montage!
+            if (emoteAdded == 0)
+            {
+                var compEmote = ResolveCompanionEmoteAnimation(provider, rootObj);
+                if (compEmote is not null && compEmote.TryGetValue(out FStructFallback[] cNotifies, "Notifies") && cNotifies is not null)
+                {
+                    foreach (var notify in cNotifies)
+                    {
+                        if (emoteAdded >= 2 || results.Count >= maxResults) break;
+                        UObject? target = null;
+                        if (notify.TryGetValue(out FPackageIndex stateRef, "NotifyStateClass") && !stateRef.IsNull)
+                            stateRef.TryLoad(out target);
+                        else if (notify.TryGetValue(out FPackageIndex notifyRef, "Notify") && !notifyRef.IsNull)
+                            notifyRef.TryLoad(out target);
+                        if (target is null) continue;
+                        var nType = target.ExportType;
+                        if (!nType.Contains("Sound", StringComparison.OrdinalIgnoreCase)
+                            && !nType.Contains("Audio", StringComparison.OrdinalIgnoreCase)
+                            && !nType.Contains("Music", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        int before = results.Count;
+                        ScanPropertiesForSounds(target.Properties, "companion_emote", "Gesto de compañero", ExtractNotifyStartTime(notify), false, 0);
+                        if (results.Count > before) emoteAdded += results.Count - before;
+                    }
+                }
+            }
+        }
+
         // 5. Skins / Backpacks / Contrails / Others -> BuiltInEmotes + direct sound properties
         if (results.Count == 0)
         {
@@ -7664,7 +9983,7 @@ public static class Program
         foreach (var prefix in new[]
         {
             "EID_", "Character_", "Backpack_", "BID_", "Pickaxe_", "Glider_",
-            "MusicPack_", "TOY_", "Toy_", "Shoes_", "Trails_", "CID_"
+            "MusicPack_", "TOY_", "Toy_", "Shoes_", "Trails_", "CID_", "Companion_"
         })
         {
             if (s.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
@@ -8363,8 +10682,125 @@ public static class Program
                 if (obj is USkeletalMesh skMesh)
                 {
                     var mats = skMesh.Materials?.Select(m => m?.Name ?? "null").ToList() ?? [];
-                    var morphs = skMesh.MorphTargets?.Select(m => m?.Name ?? "null").Take(30).ToList() ?? [];
-                    extraInfo = new { materials = mats, morphTargetCount = skMesh.MorphTargets?.Length ?? 0, morphs };
+                    var morphs = skMesh.MorphTargets?.Select(m => m?.Name ?? "null").Take(50).ToList() ?? [];
+                    var boneNames = skMesh.ReferenceSkeleton?.FinalRefBoneInfo?.Select(b => b.Name.Text).ToList() ?? [];
+                    extraInfo = new
+                    {
+                        materials = mats,
+                        morphTargetCount = skMesh.MorphTargets?.Length ?? 0,
+                        morphs,
+                        boneCount = boneNames.Count,
+                        bones = boneNames.Take(120).ToList()
+                    };
+                }
+                else if (obj is CUE4Parse.UE4.Objects.Engine.Animation.UPoseAsset poseAsset)
+                {
+                    var poseNames = poseAsset.PoseContainer?.GetPoseNames().ToList() ?? [];
+                    var tracks = poseAsset.PoseContainer?.Tracks?.Select(t => t.Text).ToList() ?? [];
+                    var curves = poseAsset.PoseContainer?.Curves?.Select(c => c.CurveName.Text).ToList() ?? [];
+                    var sampleKeys = new List<string>();
+                    if (CUE4Parse_Conversion.PoseAsset.PoseAssetConverter.TryConvert(poseAsset, out var conv))
+                    {
+                        foreach (var p in conv.Poses.Where(p => p.PoseName.Contains("blink", StringComparison.OrdinalIgnoreCase) || p.PoseName.Contains("jaw_open", StringComparison.OrdinalIgnoreCase)).Take(2))
+                        {
+                            var ks = p.Keys.Where(k => k.Location.Size() > 0.01f || MathF.Abs(k.Rotation.W) < 0.9999f)
+                                .Take(6)
+                                .Select(k => $"{k.BoneName}:pos=({k.Location.X:F2},{k.Location.Y:F2},{k.Location.Z:F2}),rot=({k.Rotation.X:F3},{k.Rotation.Y:F3},{k.Rotation.Z:F3},{k.Rotation.W:F3})");
+                            sampleKeys.Add($"{p.PoseName}=>[{string.Join("; ", ks)}]");
+                        }
+                    }
+                    extraInfo = new
+                    {
+                        bAdditivePose = poseAsset.bAdditivePose,
+                        basePoseIndex = poseAsset.BasePoseIndex,
+                        poseCount = poseNames.Count,
+                        poseNames = poseNames.Take(80).ToList(),
+                        trackCount = tracks.Count,
+                        tracks = tracks.Take(80).ToList(),
+                        curveCount = curves.Count,
+                        curves = curves.Take(40).ToList(),
+                        sampleKeys
+                    };
+                }
+                else if (obj is UAnimSequence animSeq)
+                {
+                    var floatCurves = animSeq.CompressedCurveData?.FloatCurves?
+                        .Select(fc =>
+                        {
+                            var keys = fc.FloatCurve?.Keys ?? [];
+                            float minV = keys.Length > 0 ? keys.Min(k => k.Value) : 0f;
+                            float maxV = keys.Length > 0 ? keys.Max(k => k.Value) : 0f;
+                            return $"{fc.CurveName.Text}[{keys.Length}k:{minV:F2}..{maxV:F2}]";
+                        })
+                        .ToList() ?? [];
+                    var seqNotifies = animSeq.TryGetValue(out FStructFallback[] sn, "Notifies") && sn is not null ? sn : Array.Empty<FStructFallback>();
+                    var notifies = seqNotifies.Select(n =>
+                    {
+                        float st = ExtractNotifyStartTime(n);
+                        float dur = 0f;
+                        n.TryGetValue(out dur, "Duration");
+                        UObject? tgt = null;
+                        if (n.TryGetValue(out FPackageIndex sr, "NotifyStateClass") && !sr.IsNull) sr.TryLoad(out tgt);
+                        else if (n.TryGetValue(out FPackageIndex nr, "Notify") && !nr.IsNull) nr.TryLoad(out tgt);
+                        var tProps = tgt?.Properties.Select(p => $"{p.Name.Text}={p.Tag?.GenericValue}").ToList() ?? [];
+                        return new { start = st, dur, target = tgt?.ExportType, targetName = tgt?.Name, tProps };
+                    }).ToList();
+                    var movingBones = new List<string>();
+                    try
+                    {
+                        var (aSet, _) = ConvertAnimsResilient(animSeq);
+                        var cSeq = aSet.Sequences.FirstOrDefault();
+                        if (cSeq is not null && aSet.Skeleton?.ReferenceSkeleton is { } rs)
+                        {
+                            int bc = Math.Min(rs.FinalRefBoneInfo.Length, cSeq.Tracks.Count);
+                            for (int bi = 0; bi < bc; bi++)
+                            {
+                                var tr = cSeq.Tracks[bi];
+                                if (!tr.HasKeys()) continue;
+                                var bn = rs.FinalRefBoneInfo[bi].Name.Text;
+                                var bp = rs.FinalRefBonePose[bi];
+                                float maxRotDeg = 0f, maxPosCm = 0f;
+                                var q0 = bp.Rotation; var p0 = bp.Translation; var s0 = bp.Scale3D;
+                                tr.GetBoneTransform(0, Math.Max(1, cSeq.NumFrames), ref q0, ref p0, ref s0);
+                                int stepF = Math.Max(1, cSeq.NumFrames / 12);
+                                for (int fi = 0; fi < cSeq.NumFrames; fi += stepF)
+                                {
+                                    var q = bp.Rotation; var p = bp.Translation; var s = bp.Scale3D;
+                                    tr.GetBoneTransform(fi, Math.Max(1, cSeq.NumFrames), ref q, ref p, ref s);
+                                    float dot = MathF.Abs(q.X * q0.X + q.Y * q0.Y + q.Z * q0.Z + q.W * q0.W);
+                                    float deg = 2f * MathF.Acos(Math.Clamp(dot, 0f, 1f)) * 180f / MathF.PI;
+                                    if (deg > maxRotDeg) maxRotDeg = deg;
+                                    float dx = p.X - p0.X, dy = p.Y - p0.Y, dz = p.Z - p0.Z;
+                                    float dist = MathF.Sqrt(dx * dx + dy * dy + dz * dz);
+                                    if (dist > maxPosCm) maxPosCm = dist;
+                                }
+                                // Also check deviation from rest pose at frame 0
+                                float dotR = MathF.Abs(q0.X * bp.Rotation.X + q0.Y * bp.Rotation.Y + q0.Z * bp.Rotation.Z + q0.W * bp.Rotation.W);
+                                float degR = 2f * MathF.Acos(Math.Clamp(dotR, 0f, 1f)) * 180f / MathF.PI;
+                                float distR = MathF.Sqrt((p0.X - bp.Translation.X) * (p0.X - bp.Translation.X) + (p0.Y - bp.Translation.Y) * (p0.Y - bp.Translation.Y) + (p0.Z - bp.Translation.Z) * (p0.Z - bp.Translation.Z));
+                                if (maxRotDeg > 1.5f || maxPosCm > 0.15f || degR > 5f || distR > 0.5f)
+                                    movingBones.Add($"{bn}(r:{maxRotDeg:F1}d/p:{maxPosCm:F2}cm/r0:{degR:F0}d/p0:{distR:F1}cm)");
+                            }
+                        }
+                    }
+                    catch { }
+                    extraInfo = new
+                    {
+                        numFrames = animSeq.NumFrames,
+                        length = animSeq.SequenceLength,
+                        additive = animSeq.AdditiveAnimType.ToString(),
+                        compressedCurveCount = animSeq.CompressedCurveNames?.Length ?? 0,
+                        curveCodecPath = animSeq.CurveCodecPath,
+                        floatCurveCount = floatCurves.Count,
+                        floatCurves = floatCurves.Take(100).ToList(),
+                        pupilSamples = animSeq.CompressedCurveData?.FloatCurves?
+                            .Where(fc => fc.CurveName.Text.Contains("pupil", StringComparison.OrdinalIgnoreCase))
+                            .SelectMany(fc => (fc.FloatCurve?.Keys ?? []).Where((_, idx) => idx % 8 == 0).Select(k => $"{k.Time:F2}s={k.Value:F3}"))
+                            .ToList(),
+                        movingBoneCount = movingBones.Count,
+                        movingBones = movingBones.Take(120).ToList(),
+                        notifies
+                    };
                 }
                 else if (obj is UAnimMontage mont)
                 {

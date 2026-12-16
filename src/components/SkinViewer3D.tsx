@@ -49,6 +49,7 @@ import {
 } from '../three/retargeting';
 import {
   attachStylizedUeMannequinToSkeleton,
+  CompanionDynamicEyeController,
   EmoteEffectsController,
 } from '../three/emoteEffectsEngine';
 import { isTauriRuntime, tauriApi } from '../services/tauriApi';
@@ -60,6 +61,7 @@ interface SkinViewer3DProps {
   skin: CosmeticItem | null;
   selectedVariantTag?: string | null;
   selectedVariantTags?: string[];
+  companionEmoteTrigger?: number;
   hideAudioBar?: boolean;
   onAssetLinked?: () => void;
   onNotify?: (title: string, description: string, variant?: 'success' | 'error' | 'info' | 'warning') => void;
@@ -69,6 +71,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   skin,
   selectedVariantTag = null,
   selectedVariantTags,
+  companionEmoteTrigger = 0,
   hideAudioBar = false,
   onAssetLinked,
   onNotify,
@@ -92,7 +95,12 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const skeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const actionRef = useRef<THREE.AnimationAction | null>(null);
+  const companionEmoteActionRef = useRef<THREE.AnimationAction | null>(null);
+  const companionActionsRef = useRef<Record<string, THREE.AnimationAction>>({});
+  const activeCompanionClipRef = useRef<string>('LobbyIdle');
   const effectsCtrlRef = useRef<EmoteEffectsController | null>(null);
+  const companionEffectsCtrlRef = useRef<EmoteEffectsController | null>(null);
+  const companionEyeCtrlRef = useRef<CompanionDynamicEyeController | null>(null);
   const rimLightRef = useRef<THREE.PointLight | null>(null);
   const pedestalRef = useRef<THREE.Mesh | null>(null);
   const pedestalRingRef = useRef<THREE.Mesh | null>(null);
@@ -115,6 +123,13 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const [retryNonce, setRetryNonce] = useState(0);
   const [contextLost, setContextLost] = useState(false);
   const [rendererNonce, setRendererNonce] = useState(0);
+  const [hasCompanionEmote, setHasCompanionEmote] = useState(false);
+  const [companionEmotePlaying, setCompanionEmotePlaying] = useState(false);
+  const [companionClipNames, setCompanionClipNames] = useState<string[]>([]);
+  const [activeCompanionClip, setActiveCompanionClip] = useState<string>('LobbyIdle');
+  const [activeVoiceLabel, setActiveVoiceLabel] = useState<string | null>(null);
+  const voiceLabelTimeoutRef = useRef<number | null>(null);
+  const pendingEmoteTriggerRef = useRef<number>(0);
   const loadedAssetRef = useRef<Loaded3DAsset | null>(null);
 
   const replaceLoadedAsset = (next: Loaded3DAsset | null) => {
@@ -319,11 +334,28 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       const delta = Math.min(clock.getDelta(), 0.05);
       elapsedTotal += delta;
 
-      if (mixerRef.current && idleRef.current) {
+      if (
+        mixerRef.current &&
+        (idleRef.current ||
+          companionEmoteActionRef.current?.isRunning() ||
+          activeCompanionClipRef.current !== 'LobbyIdle')
+      ) {
         mixerRef.current.update(delta);
       }
       if (effectsCtrlRef.current && actionRef.current) {
         effectsCtrlRef.current.update(actionRef.current.time);
+      }
+      const compEmoteRunning =
+        activeCompanionClipRef.current === 'CompanionEmote' &&
+        Boolean(companionEmoteActionRef.current?.isRunning());
+      if (companionEffectsCtrlRef.current && compEmoteRunning && companionEmoteActionRef.current) {
+        companionEffectsCtrlRef.current.update(companionEmoteActionRef.current.time);
+      }
+      if (companionEyeCtrlRef.current) {
+        companionEyeCtrlRef.current.update(
+          companionEmoteActionRef.current?.time ?? 0,
+          compEmoteRunning
+        );
       }
       if (modelAnchorRef.current) {
         if (swingTimerRef.current > 0) {
@@ -426,6 +458,12 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       }
       effectsCtrlRef.current?.dispose();
       effectsCtrlRef.current = null;
+      companionEffectsCtrlRef.current?.dispose();
+      companionEffectsCtrlRef.current = null;
+      companionEyeCtrlRef.current?.dispose();
+      companionEyeCtrlRef.current = null;
+      companionActionsRef.current = {};
+      activeCompanionClipRef.current = 'LobbyIdle';
       mixerRef.current?.stopAllAction();
       mixerRef.current = null;
       pedestal.geometry.dispose();
@@ -554,10 +592,25 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       mixerRef.current.stopAllAction();
       mixerRef.current = null;
       actionRef.current = null;
+      companionEmoteActionRef.current = null;
     }
+    companionActionsRef.current = {};
+    activeCompanionClipRef.current = 'LobbyIdle';
+    setHasCompanionEmote(false);
+    setCompanionEmotePlaying(false);
+    setCompanionClipNames([]);
+    setActiveCompanionClip('LobbyIdle');
     if (effectsCtrlRef.current) {
       effectsCtrlRef.current.dispose();
       effectsCtrlRef.current = null;
+    }
+    if (companionEffectsCtrlRef.current) {
+      companionEffectsCtrlRef.current.dispose();
+      companionEffectsCtrlRef.current = null;
+    }
+    if (companionEyeCtrlRef.current) {
+      companionEyeCtrlRef.current.dispose();
+      companionEyeCtrlRef.current = null;
     }
 
     const palette = skin
@@ -620,13 +673,81 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
 
       if (loadedAsset.animations.length > 0) {
         const mixer = new THREE.AnimationMixer(activeObject);
-        const action = mixer.clipAction(loadedAsset.animations[0]);
+        const idleClip =
+          loadedAsset.animations.find((c) => c.name === 'LobbyIdle') ?? loadedAsset.animations[0];
+
+        const actionsMap: Record<string, THREE.AnimationAction> = {};
+        for (const clip of loadedAsset.animations) {
+          const act = mixer.clipAction(clip);
+          const isIdle = clip === idleClip || clip.name === 'LobbyIdle';
+          act.setLoop(isIdle ? THREE.LoopRepeat : THREE.LoopOnce, isIdle ? Infinity : 1);
+          act.clampWhenFinished = false;
+          actionsMap[clip.name] = act;
+        }
+        companionActionsRef.current = actionsMap;
+
+        const action = actionsMap[idleClip.name];
         action.play();
         if (idleRef.current) {
           mixer.update(0);
         }
         mixerRef.current = mixer;
         actionRef.current = action;
+        activeCompanionClipRef.current = idleClip.name;
+        setActiveCompanionClip(idleClip.name);
+
+        const emoteAct = actionsMap['CompanionEmote'] ?? null;
+        companionEmoteActionRef.current = emoteAct;
+        setHasCompanionEmote(Boolean(emoteAct));
+
+        // Ordered list of genuine animations available on this Sidekick/Companion
+        const preferredOrder = ['LobbyIdle', 'CompanionEmote', 'Interact', 'ReactHappy', 'ActionExtra'];
+        const orderedNames = preferredOrder.filter((name) => Boolean(actionsMap[name]));
+        setCompanionClipNames(orderedNames);
+
+        if (loadedAsset.companionEmoteMetadata &&
+          (loadedAsset.companionEmoteMetadata.props.length > 0 ||
+            loadedAsset.companionEmoteMetadata.vfx.length > 0)) {
+          const cfx = new EmoteEffectsController(activeObject, loadedAsset.companionEmoteMetadata);
+          cfx.setEnabled(false);
+          companionEffectsCtrlRef.current = cfx;
+        }
+        if (loadedAsset.companionEyeAnim) {
+          companionEyeCtrlRef.current = new CompanionDynamicEyeController(
+            activeObject,
+            loadedAsset.companionEyeAnim
+          );
+        }
+
+        if (loadedAsset.animations.length > 1) {
+          mixer.addEventListener('finished', (ev: { action: THREE.AnimationAction }) => {
+            if (ev.action !== actionRef.current) {
+              activeCompanionClipRef.current = idleClip.name;
+              setActiveCompanionClip(idleClip.name);
+              setCompanionEmotePlaying(false);
+              companionEffectsCtrlRef.current?.setEnabled(false);
+              companionEyeCtrlRef.current?.reset();
+              if (actionRef.current && idleRef.current) {
+                actionRef.current.enabled = true;
+                actionRef.current.paused = false;
+                actionRef.current.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+              }
+            }
+          });
+        }
+
+        // If user requested a Companion Emote right before a new variant finished loading, play it now!
+        if (emoteAct && pendingEmoteTriggerRef.current > 0) {
+          pendingEmoteTriggerRef.current = 0;
+          action.fadeOut(0.15);
+          emoteAct.reset().setEffectiveWeight(1).fadeIn(0.15).play();
+          activeCompanionClipRef.current = 'CompanionEmote';
+          setActiveCompanionClip('CompanionEmote');
+          setCompanionEmotePlaying(true);
+          companionEffectsCtrlRef.current?.setEnabled(true);
+          handlePlayCosmeticSfx(['companion_emote', 'emote'], false);
+        }
+
         if (loadedAsset.emoteMetadata) {
           effectsCtrlRef.current = new EmoteEffectsController(
             activeObject,
@@ -647,6 +768,10 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     return () => {
       effectsCtrlRef.current?.dispose();
       effectsCtrlRef.current = null;
+      companionEffectsCtrlRef.current?.dispose();
+      companionEffectsCtrlRef.current = null;
+      companionEyeCtrlRef.current?.dispose();
+      companionEyeCtrlRef.current = null;
     };
   }, [skin?.id, loadedAsset, wireframe, showSkeleton, hiddenMeshes, rendererNonce]);
 
@@ -673,7 +798,11 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     if (gridRef.current) gridRef.current.visible = showPlatform;
   }, [showPlatform, rendererNonce]);
 
-  const handlePlayCosmeticSfx = async (preferredRoles: string[], triggerSwingArc: boolean) => {
+  const handlePlayCosmeticSfx = async (
+    preferredRoles: string[],
+    triggerSwingArc: boolean,
+    showVoiceFeedback = false
+  ): Promise<ExportedAudioTrack | null> => {
     if (triggerSwingArc) {
       swingTimerRef.current = 0.56;
       if (modelAnchorRef.current && pickaxeVfxRef.current) {
@@ -683,7 +812,7 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         pickaxeVfxRef.current.trigger(modelAnchorRef.current, geom, 0.56);
       }
     }
-    if (!skin || !isTauriRuntime()) return;
+    if (!skin || !isTauriRuntime()) return null;
     try {
       let tracks: ExportedAudioTrack[];
       if (sfxTracksRef.current?.id === skin.id) {
@@ -693,7 +822,16 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
         tracks = res.tracks || [];
         sfxTracksRef.current = { id: skin.id, tracks };
       }
-      if (tracks.length === 0) return;
+      if (tracks.length === 0) {
+        if (showVoiceFeedback) {
+          onNotify?.(
+            'Sin líneas de voz en los paks',
+            `"${skin.name}" no tiene clips de voz o sonido reproducibles en los archivos actuales del juego.`,
+            'info'
+          );
+        }
+        return null;
+      }
       const matched = tracks.filter((t) =>
         preferredRoles.some(
           (r) =>
@@ -710,14 +848,78 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       audio.pause();
       audio.src = blobUrl;
       audio.loop = false;
-      audio.volume = 0.8;
+      audio.volume = 0.85;
       audio.currentTime = 0;
       notifyForegroundAudioStart('skin-viewer-sfx');
       await audio.play().catch(() => {});
+      if (showVoiceFeedback) {
+        setActiveVoiceLabel(chosen.label);
+        if (voiceLabelTimeoutRef.current) window.clearTimeout(voiceLabelTimeoutRef.current);
+        const clearMs = Math.max(1800, Math.min(5000, Math.round((chosen.duration || 2.2) * 1000)));
+        voiceLabelTimeoutRef.current = window.setTimeout(() => setActiveVoiceLabel(null), clearMs);
+      }
+      return chosen;
     } catch {
-      // Non-fatal if cosmetic has no audio
+      return null;
     }
   };
+
+  const handlePlayCompanionClip = (clipName: string) => {
+    const actionsMap = companionActionsRef.current;
+    const targetAct = actionsMap[clipName] ?? (clipName === 'LobbyIdle' ? actionRef.current : null);
+    if (!targetAct || !mixerRef.current) {
+      if (clipName === 'CompanionEmote') {
+        pendingEmoteTriggerRef.current++;
+      }
+      return;
+    }
+    if (!idleBreathing) setIdleBreathing(true);
+    for (const act of Object.values(actionsMap)) {
+      if (act !== targetAct && act.isRunning()) {
+        act.fadeOut(0.18);
+      }
+    }
+    targetAct.enabled = true;
+    targetAct.paused = false;
+    targetAct.reset().setEffectiveWeight(1).fadeIn(0.18).play();
+    mixerRef.current.update(0);
+
+    const isEmote = clipName === 'CompanionEmote';
+    activeCompanionClipRef.current = clipName;
+    setActiveCompanionClip(clipName);
+    setCompanionEmotePlaying(isEmote);
+    companionEffectsCtrlRef.current?.setEnabled(isEmote);
+    if (!isEmote) {
+      companionEyeCtrlRef.current?.reset();
+    }
+
+    if (isEmote) {
+      handlePlayCosmeticSfx(['companion_emote', 'emote'], false, false);
+    } else if (clipName === 'Interact' || clipName === 'ReactHappy' || clipName === 'ActionExtra') {
+      handlePlayCosmeticSfx(['companion_voice', 'pet_sfx', 'voice'], false, false);
+    }
+  };
+
+  const handlePlayCompanionEmote = () => {
+    handlePlayCompanionClip('CompanionEmote');
+  };
+
+  const handlePlayCompanionVoice = () => {
+    handlePlayCosmeticSfx(['companion_voice', 'pet_sfx', 'voice', 'voz'], false, true);
+  };
+
+  useEffect(() => {
+    if (companionEmoteTrigger > 0) {
+      handlePlayCompanionEmote();
+    }
+  }, [companionEmoteTrigger]);
+
+  useEffect(() => {
+    setActiveVoiceLabel(null);
+    return () => {
+      if (voiceLabelTimeoutRef.current) window.clearTimeout(voiceLabelTimeoutRef.current);
+    };
+  }, [skin?.id]);
 
   const handleResetCamera = () => {
     if (cameraRef.current && controlsRef.current) {
@@ -1242,6 +1444,66 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
                 <span>Picar</span>
               </button>
             )}
+            {skin?.typeValue === 'sidekick' && loadedAsset && hasCompanionEmote && (
+              <button
+                onClick={handlePlayCompanionEmote}
+                className={`px-3 py-1.5 rounded-xl text-xs font-black flex items-center gap-1.5 shadow-lg cursor-pointer transition-all ${
+                  companionEmotePlaying
+                    ? 'bg-gradient-to-r from-pink-500 to-violet-500 text-white ring-2 ring-pink-300/60'
+                    : 'bg-gradient-to-r from-violet-500 to-pink-500 hover:from-violet-400 hover:to-pink-400 text-white'
+                }`}
+                title="Reproducir el gesto de compañero original con expresiones faciales, efectos y sonido del juego"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                <span>{companionEmotePlaying ? 'Repitiendo gesto' : 'Gesto de compañero'}</span>
+              </button>
+            )}
+            {skin?.typeValue === 'sidekick' &&
+              loadedAsset &&
+              companionClipNames.filter((n) => n !== 'CompanionEmote').length > 1 && (
+                <div className="flex items-center gap-1 bg-slate-950/85 border border-violet-500/35 rounded-xl p-1 backdrop-blur-md">
+                  {companionClipNames
+                    .filter((n) => n !== 'CompanionEmote')
+                    .map((clipName) => {
+                      const label =
+                        clipName === 'LobbyIdle'
+                          ? 'Espera'
+                          : clipName === 'Interact'
+                            ? 'Saludo'
+                            : clipName === 'ReactHappy'
+                              ? 'Feliz'
+                              : 'Acción';
+                      const active = activeCompanionClip === clipName;
+                      return (
+                        <button
+                          key={clipName}
+                          onClick={() => handlePlayCompanionClip(clipName)}
+                          className={`px-2 py-0.5 rounded-lg text-[11px] font-bold cursor-pointer transition-colors ${
+                            active
+                              ? 'bg-violet-500/30 text-violet-100 border border-violet-400/50'
+                              : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                          }`}
+                          title={`Reproducir animación real "${label}" de esta mascota`}
+                        >
+                          {label}
+                        </button>
+                      );
+                    })}
+                </div>
+              )}
+            {(skin?.typeValue === 'sidekick' ||
+              skin?.typeValue === 'pet' ||
+              skin?.typeValue === 'petcarrier') &&
+              loadedAsset && (
+                <button
+                  onClick={handlePlayCompanionVoice}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/35 border border-emerald-400/50 text-emerald-200 text-xs font-bold flex items-center gap-1.5 shadow-lg cursor-pointer transition-all"
+                  title="Reproducir una frase o sonido original de esta mascota desde los archivos de Fortnite"
+                >
+                  <Volume2 className="w-3.5 h-3.5 text-emerald-300" />
+                  <span>{activeVoiceLabel ? activeVoiceLabel : 'Voz / Sonido'}</span>
+                </button>
+              )}
             {skin?.typeValue === 'glider' && loadedAsset && (
               <button
                 onClick={() => handlePlayCosmeticSfx(['open', 'loop'], false)}

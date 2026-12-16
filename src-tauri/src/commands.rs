@@ -1104,7 +1104,12 @@ pub async fn resolve_cosmetic_audio(
         .join("audio")
         .join(&detected.build)
         .join(&safe_id);
-    let manifest_path = audio_dir.join("manifest_v1.json");
+    let manifest_filename = if cosmetic.type_value == "sidekick" {
+        "manifest_v2.json"
+    } else {
+        "manifest_v1.json"
+    };
+    let manifest_path = audio_dir.join(manifest_filename);
 
     // Fast path: disk-cached audio tracks for this build.
     // Empty manifests ("[]") expire after 10 minutes so newly published mid-patch dynamicKeys
@@ -1180,7 +1185,7 @@ pub async fn resolve_cosmetic_audio(
 
     if let Ok(json_str) = serde_json::to_string_pretty(&playable) {
         let _ = std::fs::create_dir_all(&audio_dir);
-        let tmp = audio_dir.join("manifest_v1.json.tmp");
+        let tmp = audio_dir.join(format!("{}.tmp", manifest_filename));
         if std::fs::write(&tmp, json_str).is_ok() {
             let _ = std::fs::rename(&tmp, &manifest_path);
         }

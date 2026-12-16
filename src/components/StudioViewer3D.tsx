@@ -37,6 +37,7 @@ import {
   type RetargetCompatibilityReport,
 } from '../three/retargeting';
 import {
+  CompanionDynamicEyeController,
   EmoteEffectsController,
   mountEmotePropsOnSkin,
   type MountedPropsHandle,
@@ -101,6 +102,8 @@ interface StudioViewer3DProps {
   emoteSource: StudioEmoteSource;
   lockerSources?: StudioLockerSources;
   pickaxeSwing?: StudioPickaxeSwingRequest | null;
+  sidekickEmoteNonce?: number;
+  sidekickAnimRequest?: { clipName: string; nonce: number } | null;
   preferredStandaloneSlot?: 'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null;
   backdropTheme?: StudioBackdropTheme;
   isPlaying: boolean;
@@ -118,6 +121,8 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   emoteSource,
   lockerSources,
   pickaxeSwing = null,
+  sidekickEmoteNonce = 0,
+  sidekickAnimRequest = null,
   preferredStandaloneSlot = null,
   backdropTheme = 'dark',
   isPlaying,
@@ -151,6 +156,13 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
   const standalonePickaxeGeomRef = useRef<PickaxeGeometryInfo | null>(null);
   const pickaxeVfxRef = useRef<PickaxeSwingVfxController | null>(null);
   const standaloneKindRef = useRef<'backpack' | 'pickaxe' | 'shoe' | 'glider' | 'sidekick' | null>(null);
+  const standaloneMixerRef = useRef<THREE.AnimationMixer | null>(null);
+  const standaloneIdleActionRef = useRef<THREE.AnimationAction | null>(null);
+  const standaloneEmoteActionRef = useRef<THREE.AnimationAction | null>(null);
+  const standaloneActionsRef = useRef<Record<string, THREE.AnimationAction>>({});
+  const standaloneActiveClipRef = useRef<string>('LobbyIdle');
+  const standaloneEffectsCtrlRef = useRef<EmoteEffectsController | null>(null);
+  const standaloneEyeCtrlRef = useRef<CompanionDynamicEyeController | null>(null);
   const skeletonHelperRef = useRef<THREE.SkeletonHelper | null>(null);
   const mixerRef = useRef<THREE.AnimationMixer | null>(null);
   const actionRef = useRef<THREE.AnimationAction | null>(null);
@@ -305,6 +317,25 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       if (mountedLockerRef.current) {
         mountedLockerRef.current.update(elapsedTotal);
       }
+      if (standaloneMixerRef.current) {
+        standaloneMixerRef.current.update(dt);
+        const standaloneEmoteRunning =
+          standaloneActiveClipRef.current === 'CompanionEmote' &&
+          Boolean(standaloneEmoteActionRef.current?.isRunning());
+        if (
+          standaloneEffectsCtrlRef.current &&
+          standaloneEmoteRunning &&
+          standaloneEmoteActionRef.current
+        ) {
+          standaloneEffectsCtrlRef.current.update(standaloneEmoteActionRef.current.time);
+        }
+        if (standaloneEyeCtrlRef.current) {
+          standaloneEyeCtrlRef.current.update(
+            standaloneEmoteActionRef.current?.time ?? 0,
+            standaloneEmoteRunning
+          );
+        }
+      }
       // Standalone accessory gentle showcase or Pickaxe swing arc (when no skin is equipped)
       if (standaloneAnchorRef.current && standaloneAnchorRef.current.children.length > 0) {
         const sa = standaloneAnchorRef.current;
@@ -390,6 +421,12 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       if (captureHandleRef) captureHandleRef.current = null;
       effectsCtrlRef.current?.dispose();
       effectsCtrlRef.current = null;
+      standaloneEffectsCtrlRef.current?.dispose();
+      standaloneEffectsCtrlRef.current = null;
+      standaloneEyeCtrlRef.current?.dispose();
+      standaloneEyeCtrlRef.current = null;
+      standaloneActionsRef.current = {};
+      standaloneActiveClipRef.current = 'LobbyIdle';
       pickaxeVfxRef.current?.dispose();
       pickaxeVfxRef.current = null;
       mountedPropsRef.current?.cleanup();
@@ -518,6 +555,18 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     const standaloneAnchor = standaloneAnchorRef.current;
     if (!scene) return;
 
+    if (standaloneMixerRef.current) {
+      standaloneMixerRef.current.stopAllAction();
+      standaloneMixerRef.current = null;
+      standaloneIdleActionRef.current = null;
+      standaloneEmoteActionRef.current = null;
+    }
+    standaloneEffectsCtrlRef.current?.dispose();
+    standaloneEffectsCtrlRef.current = null;
+    standaloneEyeCtrlRef.current?.dispose();
+    standaloneEyeCtrlRef.current = null;
+    standaloneActionsRef.current = {};
+    standaloneActiveClipRef.current = 'LobbyIdle';
     if (standaloneAnchor) {
       while (standaloneAnchor.children.length > 0) {
         standaloneAnchor.remove(standaloneAnchor.children[0]);
@@ -583,6 +632,61 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
             ? analyzePickaxeGeometry(standaloneAnchor, chosenEntry.cosmetic.name)
             : null;
 
+        // Play genuine LobbyIdle + enable CompanionEmote / extra clips + VFX + dilating puppy eyes!
+        if (chosenSlot === 'sidekick' && chosenEntry.asset.animations.length > 0) {
+          const sAnims = chosenEntry.asset.animations;
+          const idleClip = sAnims.find((c) => c.name === 'LobbyIdle') ?? sAnims[0] ?? null;
+          const sMixer = new THREE.AnimationMixer(cloned);
+          standaloneMixerRef.current = sMixer;
+
+          const sMap: Record<string, THREE.AnimationAction> = {};
+          for (const clip of sAnims) {
+            const act = sMixer.clipAction(clip);
+            const isIdle = clip === idleClip || clip.name === 'LobbyIdle';
+            act.setLoop(isIdle ? THREE.LoopRepeat : THREE.LoopOnce, isIdle ? Infinity : 1);
+            act.clampWhenFinished = false;
+            sMap[clip.name] = act;
+            if (isIdle && !standaloneIdleActionRef.current) standaloneIdleActionRef.current = act;
+            if (clip.name === 'CompanionEmote') standaloneEmoteActionRef.current = act;
+          }
+          standaloneActionsRef.current = sMap;
+          standaloneActiveClipRef.current = idleClip?.name ?? 'LobbyIdle';
+
+          if (standaloneIdleActionRef.current) {
+            standaloneIdleActionRef.current.play();
+          }
+
+          if (sAnims.length > 1) {
+            sMixer.addEventListener('finished', (ev: { action: THREE.AnimationAction }) => {
+              if (ev.action !== standaloneIdleActionRef.current) {
+                standaloneActiveClipRef.current = idleClip?.name ?? 'LobbyIdle';
+                standaloneEffectsCtrlRef.current?.setEnabled(false);
+                standaloneEyeCtrlRef.current?.reset();
+                if (standaloneIdleActionRef.current) {
+                  standaloneIdleActionRef.current.enabled = true;
+                  standaloneIdleActionRef.current.paused = false;
+                  standaloneIdleActionRef.current.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+                }
+              }
+            });
+          }
+
+          const cMeta = chosenEntry.asset.companionEmoteMetadata;
+          if (cMeta && (cMeta.props.length > 0 || cMeta.vfx.length > 0)) {
+            const fx = new EmoteEffectsController(cloned, cMeta);
+            fx.setEnabled(false);
+            standaloneEffectsCtrlRef.current = fx;
+          }
+          if (chosenEntry.asset.companionEyeAnim) {
+            standaloneEyeCtrlRef.current = new CompanionDynamicEyeController(
+              cloned,
+              chosenEntry.asset.companionEyeAnim
+            );
+          }
+
+          sMixer.update(0);
+        }
+
         const pal = getRarityPalette(chosenEntry.cosmetic.rarityValue, chosenEntry.cosmetic.seriesColors);
         if (rimLightRef.current) rimLightRef.current.color.set(pal.accentHex);
         if (ringRef.current) {
@@ -644,6 +748,46 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
       controls.update();
     }
   }, [isGliderShowcaseActive, skinSource.mode]);
+
+  // Trigger Sidekick CompanionEmote or any extra Companion clip (next to Skin OR standalone!)
+  const playStandaloneSidekickClip = (clipName: string) => {
+    const sMixer = standaloneMixerRef.current;
+    const sMap = standaloneActionsRef.current;
+    const targetAct =
+      sMap[clipName] ?? (clipName === 'LobbyIdle' ? standaloneIdleActionRef.current : null);
+    if (!sMixer || !targetAct) return;
+    for (const act of Object.values(sMap)) {
+      if (act !== targetAct && act.isRunning()) {
+        act.fadeOut(0.18);
+      }
+    }
+    standaloneActiveClipRef.current = clipName;
+    targetAct.enabled = true;
+    targetAct.paused = false;
+    targetAct.reset().setEffectiveWeight(1).fadeIn(0.18).play();
+    sMixer.update(0);
+    const isEmote = clipName === 'CompanionEmote';
+    standaloneEffectsCtrlRef.current?.setEnabled(isEmote);
+    if (!isEmote) {
+      standaloneEyeCtrlRef.current?.reset();
+    }
+  };
+
+  useEffect(() => {
+    if (!sidekickEmoteNonce || sidekickEmoteNonce <= 0) return;
+    if (mountedLockerRef.current?.triggerSidekickEmote()) {
+      return;
+    }
+    playStandaloneSidekickClip('CompanionEmote');
+  }, [sidekickEmoteNonce]);
+
+  useEffect(() => {
+    if (!sidekickAnimRequest || sidekickAnimRequest.nonce <= 0) return;
+    if (mountedLockerRef.current?.playSidekickClip(sidekickAnimRequest.clipName)) {
+      return;
+    }
+    playStandaloneSidekickClip(sidekickAnimRequest.clipName);
+  }, [sidekickAnimRequest?.nonce]);
 
   // Play real Fortnite Pickaxe Swing animation (on Skin OR standalone Pickaxe!)
   useEffect(() => {
@@ -783,7 +927,11 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
         activeRoot,
         emoteSource.clip,
         0.931,
-        emoteSource.emoteAsset?.scene
+        emoteSource.emoteAsset?.scene,
+        {
+          skinFacePoses: skinSource.loadedAsset?.skinFacePoses ?? null,
+          emoteMetadata: emoteMeta,
+        }
       );
       setReport(nextReport);
       onReportChange?.(nextReport);
@@ -1001,6 +1149,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
         !lockerSources?.backpack &&
         !(lockerSources?.pickaxe && lockerSources.showPickaxe !== false) &&
         !lockerSources?.shoe &&
+        !lockerSources?.sidekick &&
         !(lockerSources?.glider && lockerSources.showGlider !== false) && (
         <div className="absolute inset-0 bg-[#070b15]/88 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center z-10">
           <div className="max-w-sm space-y-3">

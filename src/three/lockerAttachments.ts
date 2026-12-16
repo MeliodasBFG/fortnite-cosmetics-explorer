@@ -2,6 +2,10 @@ import * as THREE from 'three';
 import { clone as cloneSkinned } from 'three/examples/jsm/utils/SkeletonUtils.js';
 import type { Loaded3DAsset } from './modelLoader';
 import { analyzePickaxeGeometry, type PickaxeGeometryInfo } from './pickaxeSwingVfx';
+import {
+  CompanionDynamicEyeController,
+  EmoteEffectsController,
+} from './emoteEffectsEngine';
 
 export interface LockerAttachmentsInput {
   backpack?: Loaded3DAsset | null;
@@ -24,6 +28,10 @@ export interface MountedLockerHandle {
   };
   pickaxeObject: THREE.Object3D | null;
   pickaxeGeomInfo: PickaxeGeometryInfo | null;
+  hasSidekickEmote: boolean;
+  sidekickClipNames: string[];
+  triggerSidekickEmote: () => boolean;
+  playSidekickClip: (clipName: string) => boolean;
   update: (elapsedSec: number) => void;
   cleanup: () => void;
 }
@@ -366,9 +374,17 @@ export function mountLockerItemsOnSkin(
     });
   }
 
-  // 5. Sidekick / Companion -> stands right beside the skin on the pedestal with its own real idle animation!
+  // 5. Sidekick / Companion -> stands right beside the skin on the pedestal with its own real idle,
+  //    CompanionEmote (+ Niagara VFX + dilating puppy eyes!), and extra clips (Interact / ReactHappy / ActionExtra)!
   let sidekickMixer: THREE.AnimationMixer | null = null;
+  let sidekickIdleAction: THREE.AnimationAction | null = null;
+  let sidekickEmoteAction: THREE.AnimationAction | null = null;
+  const sidekickActionsByName = new Map<string, THREE.AnimationAction>();
+  let activeSidekickClip = 'LobbyIdle';
+  let sidekickEffectsCtrl: EmoteEffectsController | null = null;
+  let sidekickEyeCtrl: CompanionDynamicEyeController | null = null;
   let lastSidekickElapsed = 0;
+
   if (attachments.sidekick) {
     const cloned = cloneSkinned(attachments.sidekick.scene);
     enableShadowsAndNoCull(cloned);
@@ -396,26 +412,95 @@ export function mountLockerItemsOnSkin(
     sceneRoot.add(sidekickPivot);
     mountedSlots.sidekick = true;
 
-    const idleClip = attachments.sidekick.animations?.[0];
-    if (idleClip) {
+    const anims = attachments.sidekick.animations ?? [];
+    const idleClip = anims.find((c) => c.name === 'LobbyIdle') ?? anims[0] ?? null;
+
+    if (anims.length > 0) {
       sidekickMixer = new THREE.AnimationMixer(cloned);
-      const act = sidekickMixer.clipAction(idleClip);
-      act.setLoop(THREE.LoopRepeat, Infinity);
-      act.play();
+      for (const clip of anims) {
+        const act = sidekickMixer.clipAction(clip);
+        const isIdle = clip === idleClip || clip.name === 'LobbyIdle';
+        act.setLoop(isIdle ? THREE.LoopRepeat : THREE.LoopOnce, isIdle ? Infinity : 1);
+        act.clampWhenFinished = false;
+        sidekickActionsByName.set(clip.name, act);
+        if (isIdle && !sidekickIdleAction) sidekickIdleAction = act;
+        if (clip.name === 'CompanionEmote') sidekickEmoteAction = act;
+      }
+
+      if (sidekickIdleAction) {
+        sidekickIdleAction.play();
+      }
+
+      sidekickMixer.addEventListener('finished', (ev: { action: THREE.AnimationAction }) => {
+        if (ev.action !== sidekickIdleAction) {
+          activeSidekickClip = 'LobbyIdle';
+          sidekickEffectsCtrl?.setEnabled(false);
+          sidekickEyeCtrl?.reset();
+          if (sidekickIdleAction) {
+            sidekickIdleAction.enabled = true;
+            sidekickIdleAction.paused = false;
+            sidekickIdleAction.reset().setEffectiveWeight(1).fadeIn(0.25).play();
+          }
+        }
+      });
       sidekickMixer.update(0);
     }
 
+    const compMeta = attachments.sidekick.companionEmoteMetadata;
+    if (compMeta && (compMeta.props.length > 0 || compMeta.vfx.length > 0)) {
+      sidekickEffectsCtrl = new EmoteEffectsController(cloned, compMeta);
+      sidekickEffectsCtrl.setEnabled(false);
+    }
+    const eyeMeta = attachments.sidekick.companionEyeAnim;
+    if (eyeMeta) {
+      sidekickEyeCtrl = new CompanionDynamicEyeController(cloned, eyeMeta);
+    }
+
     const mixerRef = sidekickMixer;
+    const fxRef = sidekickEffectsCtrl;
+    const eyeRef = sidekickEyeCtrl;
     addedCleanups.push(() => {
+      fxRef?.dispose();
+      eyeRef?.dispose();
       mixerRef?.stopAllAction();
       sceneRoot.remove(sidekickPivot);
     });
   }
 
+  const playSidekickClip = (clipName: string): boolean => {
+    if (!sidekickMixer) return false;
+    const targetAct =
+      sidekickActionsByName.get(clipName) ??
+      (clipName === 'LobbyIdle' ? sidekickIdleAction : null);
+    if (!targetAct) return false;
+
+    for (const act of sidekickActionsByName.values()) {
+      if (act !== targetAct && act.isRunning()) {
+        act.fadeOut(0.18);
+      }
+    }
+    activeSidekickClip = clipName;
+    targetAct.enabled = true;
+    targetAct.paused = false;
+    targetAct.reset().setEffectiveWeight(1).fadeIn(0.18).play();
+    sidekickMixer.update(0);
+
+    const isEmote = clipName === 'CompanionEmote';
+    sidekickEffectsCtrl?.setEnabled(isEmote);
+    if (!isEmote) {
+      sidekickEyeCtrl?.reset();
+    }
+    return true;
+  };
+
   return {
     mountedSlots,
     pickaxeObject,
     pickaxeGeomInfo,
+    hasSidekickEmote: Boolean(sidekickEmoteAction),
+    sidekickClipNames: Array.from(sidekickActionsByName.keys()),
+    triggerSidekickEmote: () => playSidekickClip('CompanionEmote'),
+    playSidekickClip,
     update: (elapsedSec: number) => {
       if (gliderPivot) {
         gliderPivot.position.y = gliderBaseY + Math.sin(elapsedSec * 1.6) * 0.055;
@@ -425,6 +510,14 @@ export function mountLockerItemsOnSkin(
         const dt = Math.max(0, Math.min(0.05, elapsedSec - lastSidekickElapsed));
         lastSidekickElapsed = elapsedSec;
         if (dt > 0) sidekickMixer.update(dt);
+        const emoteRunning =
+          activeSidekickClip === 'CompanionEmote' && Boolean(sidekickEmoteAction?.isRunning());
+        if (sidekickEffectsCtrl && emoteRunning && sidekickEmoteAction) {
+          sidekickEffectsCtrl.update(sidekickEmoteAction.time);
+        }
+        if (sidekickEyeCtrl) {
+          sidekickEyeCtrl.update(sidekickEmoteAction?.time ?? 0, emoteRunning);
+        }
       }
     },
     cleanup: () => {

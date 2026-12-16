@@ -468,4 +468,68 @@ describe('Motor de compatibilidad de esqueletos, texturas PBR y retargeting 3D',
     const angleDiff = 2 * Math.acos(Math.min(1, Math.abs(q1.dot(tgtJawRest))));
     expect(angleDiff).toBeCloseTo(0.35, 2);
   });
+
+  it('sintetiza expresiones faciales exactas por skin evaluando skinFacePoses × emoteMetadata.faceCurves', () => {
+    const skinRig = buildHumanoidReferenceRig({ convention: 'unreal' });
+    const head = skinRig.root.getObjectByName('head')!;
+    const lidL = new THREE.Bone();
+    lidL.name = 'FACIAL_L_EyelidUpperA';
+    const lidRestQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.1, -0.2, 0.05)).normalize();
+    lidL.quaternion.copy(lidRestQ);
+    lidL.position.set(0.03, 0.05, 0.08);
+    head.add(lidL);
+    inspectSkeleton(skinRig.root);
+
+    const blinkDeltaQ = new THREE.Quaternion().setFromEuler(new THREE.Euler(0.4, 0, 0)).normalize();
+
+    const emoteClip = new THREE.AnimationClip('PoseDrivenEmote', 0.2, [
+      new THREE.QuaternionKeyframeTrack('pelvis.quaternion', [0, 0.2], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('spine_01.quaternion', [0, 0.2], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('upperarm_l.quaternion', [0, 0.2], [0, 0, 0, 1, 0.1, 0, 0, 0.995]),
+      new THREE.QuaternionKeyframeTrack('upperarm_r.quaternion', [0, 0.2], [0, 0, 0, 1, -0.1, 0, 0, 0.995]),
+      new THREE.QuaternionKeyframeTrack('thigh_l.quaternion', [0, 0.2], [0, 0, 0, 1, 0, 0, 0, 1]),
+      new THREE.QuaternionKeyframeTrack('thigh_r.quaternion', [0, 0.2], [0, 0, 0, 1, 0, 0, 0, 1]),
+    ]);
+
+    const res = retargetAnimationClip(skinRig.root, emoteClip, 0.931, null, {
+      skinFacePoses: {
+        l_blink_pose: [
+          {
+            b: 'FACIAL_L_EyelidUpperA',
+            q: [blinkDeltaQ.x, blinkDeltaQ.y, blinkDeltaQ.z, blinkDeltaQ.w],
+            p: [0, -0.012, 0],
+          },
+        ],
+      },
+      emoteMetadata: {
+        version: 2,
+        duration: 0.2,
+        props: [],
+        vfx: [],
+        faceCurveFps: 15,
+        faceCurves: {
+          // MetaHuman CTRL_expressions_eyeBlinkL aliases cleanly to l_blink_pose!
+          ctrl_expressions_eyeblinkl: [0, 0.5, 1.0],
+        },
+      },
+    });
+
+    expect(res.report.compatible).toBe(true);
+    expect(res.clip).not.toBeNull();
+    const rotTrk = res.clip!.tracks.find((t) => t.name === 'FACIAL_L_EyelidUpperA.quaternion');
+    const posTrk = res.clip!.tracks.find((t) => t.name === 'FACIAL_L_EyelidUpperA.position');
+    expect(rotTrk).toBeDefined();
+    expect(posTrk).toBeDefined();
+
+    // Frame 0 (weight 0) == exact rest pose
+    const q0 = new THREE.Quaternion(rotTrk!.values[0], rotTrk!.values[1], rotTrk!.values[2], rotTrk!.values[3]);
+    expect(Math.abs(q0.dot(lidRestQ))).toBeCloseTo(1.0, 4);
+    expect(posTrk!.values[1]).toBeCloseTo(0.05, 4);
+
+    // Frame 2 (weight 1.0) == exact blinkDeltaQ * lidRestQ and Y lowered by 1.2cm
+    const q2 = new THREE.Quaternion(rotTrk!.values[8], rotTrk!.values[9], rotTrk!.values[10], rotTrk!.values[11]);
+    const expectedQ2 = blinkDeltaQ.clone().multiply(lidRestQ).normalize();
+    expect(Math.abs(q2.dot(expectedQ2))).toBeCloseTo(1.0, 3);
+    expect(posTrk!.values[7]).toBeCloseTo(0.038, 3);
+  });
 });
