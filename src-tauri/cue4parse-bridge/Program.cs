@@ -1123,6 +1123,7 @@ public static class Program
         // - Outfits: FrontendAnimMontageIdleOverride -> DefaultMontageLookupTable -> official Male/Female BR idle
         // - Companions/Sidekicks: AnimTableAsset (ProxyTable RuntimeValues) -> Companion Idle/Lobby sequence
         UAnimationAsset? lobbyIdleAnim = null;
+        UAnimationAsset? companionBasePoseAnim = null;
         UAnimationAsset? companionTailAnim = null;
         bool isCompanion = rootObj.ExportType.Contains("CompanionItemDefinition", StringComparison.OrdinalIgnoreCase);
         if (rootObj.ExportType.Contains("CharacterItemDefinition", StringComparison.OrdinalIgnoreCase))
@@ -1131,10 +1132,10 @@ public static class Program
         }
         else if (isCompanion)
         {
-            lobbyIdleAnim = ResolveCompanionIdleAnimation(provider, rootObj, out companionTailAnim);
+            lobbyIdleAnim = ResolveCompanionIdleAnimation(provider, rootObj, out companionBasePoseAnim, out companionTailAnim);
         }
 
-        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim, isCompanion, companionTailAnim);
+        var meshErr = ExportMergedMeshPartsToGlb(safeName, parts, variantState, outGlbPath, lobbyIdleAnim, isCompanion, companionBasePoseAnim, companionTailAnim);
         if (meshErr is not null)
         {
             WriteJson(new { ok = false, error = meshErr });
@@ -2606,6 +2607,7 @@ public static class Program
         string outputGlbPath,
         UAnimationAsset? lobbyIdleAnim = null,
         bool isCompanionSkeleton = false,
+        UAnimationAsset? companionBasePoseAnim = null,
         UAnimationAsset? companionTailAnim = null)
     {
         var options = new ExportOptions(
@@ -2799,7 +2801,7 @@ public static class Program
         if (lobbyIdleAnim is not null && sharedBones.Count > 0)
         {
             if (isCompanionSkeleton)
-                TryEmbedCompanionIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle", companionTailAnim);
+                TryEmbedCompanionIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle", companionBasePoseAnim, companionTailAnim);
             else
                 TryEmbedLobbyIdleAnimation(lobbyIdleAnim, sharedBones, "LobbyIdle");
         }
@@ -2817,19 +2819,23 @@ public static class Program
     private static UAnimationAsset? ResolveCompanionIdleAnimation(
         DefaultFileProvider provider,
         UObject companionObj,
+        out UAnimationAsset? baseStandPoseAnim,
         out UAnimationAsset? tailOverlayAnim)
     {
+        baseStandPoseAnim = null;
         tailOverlayAnim = null;
         UAnimationAsset? bestIdle = null;
         int bestScore = -1;
         UAnimationAsset? standPoseAnim = null;
+        int bestBasePoseScore = -1;
 
         static bool IsGoodStandingAdditive(string lower)
         {
             return lower.Contains("stand_lp_add")
                 || lower.Contains("loco_stand_lp_add")
                 || lower.Contains("breathing_add")
-                || lower.Contains("breath_add");
+                || lower.Contains("breath_add")
+                || lower.EndsWith("_breathing");
         }
 
         void ConsiderAnim(UAnimationAsset? anim)
@@ -2849,8 +2855,20 @@ public static class Program
                 || n.Contains("sprint") || n.Contains("jog") || n.Contains("dash"))
                 return;
 
-            if (n.Contains("cor_stand_pose") || n.EndsWith("_stand_pose"))
-                standPoseAnim ??= anim;
+            // Track best non-additive calm standing base pose for composing cooked AAT_LocalSpaceBase additives
+            bool isRawAdditiveAsset = anim is UAnimSequence us && us.AdditiveAnimType != EAdditiveAnimationType.AAT_None;
+            if (!isRawAdditiveAsset && !n.Contains("_add") && !n.Contains("angry") && !n.Contains("worried") && !n.Contains("bored") && !n.Contains("sit"))
+            {
+                int bpScore = -1;
+                if (n.Contains("cor_stand_pose") || n.EndsWith("_stand_pose")) bpScore = 100;
+                else if (n.EndsWith("_pose_idle")) bpScore = 95;
+                else if (n.Contains("cor_base_pose") || n.EndsWith("_base_pose")) bpScore = 80;
+                if (bpScore > bestBasePoseScore)
+                {
+                    bestBasePoseScore = bpScore;
+                    standPoseAnim = anim;
+                }
+            }
 
             int score = 0;
             if ((n.Contains("frontend") || n.Contains("lobby")) && n.Contains("idle")) score = 155;
@@ -3012,8 +3030,22 @@ public static class Program
                     }
                 }
 
+                // Also discover sibling non-additive Stand_Pose / Pose_Idle if not yet found
+                if (standPoseAnim is null)
+                {
+                    foreach (var baseSuffix in new[] { "_COR_Stand_Pose", "_COR_Loco_Stand_Pose", "_Pose_Idle", "_COR_Base_Pose" })
+                    {
+                        var loadedBase = LoadRequestedObject(provider, $"{folder}/{prefix}{baseSuffix}");
+                        if (loadedBase is UAnimationAsset bAnim)
+                        {
+                            standPoseAnim = bAnim;
+                            break;
+                        }
+                    }
+                }
+
                 // Also discover gentle tail-wag overlay for quadrupeds (*_COR_Tail_Mild_ADD)
-                if (bestIdle is not null && bestIdle.Name.Contains("Breathing_ADD", StringComparison.OrdinalIgnoreCase))
+                if (bestIdle is not null && bestIdle.Name.Contains("Breathing", StringComparison.OrdinalIgnoreCase))
                 {
                     foreach (var tailSuffix in new[] { "_COR_Tail_Mild_ADD", "_COR_Tail_Bold_ADD" })
                     {
@@ -3029,6 +3061,7 @@ public static class Program
             }
         }
 
+        baseStandPoseAnim = standPoseAnim;
         return bestIdle;
     }
 
@@ -3053,6 +3086,7 @@ public static class Program
         UAnimationAsset idleAnim,
         Dictionary<string, NodeBuilder> sharedBones,
         string clipName,
+        UAnimationAsset? baseStandPoseAnim = null,
         UAnimationAsset? tailOverlayAnim = null)
     {
         try
@@ -3060,19 +3094,56 @@ public static class Program
             var (animSet, _) = ConvertAnimsResilient(idleAnim);
             if (animSet.Sequences.Count == 0) return;
 
-            // CUE4Parse ConvertAdditive() already bakes additive sequences onto RefPoseSeq into full poses,
-            // so pick the longest sequence with tracks regardless of the original IsAdditive flag.
             var seq = animSet.Sequences
                 .Where(s => s.NumFrames > 0 && s.Tracks.Count > 0)
                 .OrderByDescending(s => s.NumFrames)
                 .FirstOrDefault();
             if (seq is null) return;
 
+            // Detect whether this sequence is a cooked raw additive loop (AAT_LocalSpaceBase with stripped RefPoseSeq)
+            // so we compose its local-space deltas onto baseStandPoseAnim (*_COR_Stand_Pose) instead of writing raw
+            // additive identity quaternions directly as absolute bone orientations!
+            bool isRawAdditive = seq._hasAdditiveTracks
+                || (idleAnim is UAnimSequence uSeq
+                    && uSeq.AdditiveAnimType != EAdditiveAnimationType.AAT_None
+                    && !uSeq.IsValidAdditive());
+
             var refSkel = animSet.Skeleton.ReferenceSkeleton;
             var boneInfos = refSkel.FinalRefBoneInfo;
             var bonePoses = refSkel.FinalRefBonePose;
             int boneCount = Math.Min(Math.Min(boneInfos.Length, bonePoses.Length), seq.Tracks.Count);
             if (boneCount == 0) return;
+
+            // Extract calm standing base pose (frame 0 of *_COR_Stand_Pose / *_Pose_Idle) when composing raw additives
+            var standBaseRot = new Dictionary<string, FQuat>(StringComparer.OrdinalIgnoreCase);
+            var standBasePos = new Dictionary<string, FVector>(StringComparer.OrdinalIgnoreCase);
+            if ((isRawAdditive || tailOverlayAnim is not null) && baseStandPoseAnim is not null)
+            {
+                try
+                {
+                    var (baseSet, _) = ConvertAnimsResilient(baseStandPoseAnim);
+                    var baseSeq = baseSet.Sequences.FirstOrDefault(s => s.NumFrames > 0 && s.Tracks.Count > 0);
+                    if (baseSeq is not null && !baseSeq._hasAdditiveTracks)
+                    {
+                        var bSkel = baseSet.Skeleton.ReferenceSkeleton;
+                        int bCnt = Math.Min(Math.Min(bSkel.FinalRefBoneInfo.Length, bSkel.FinalRefBonePose.Length), baseSeq.Tracks.Count);
+                        for (int bi = 0; bi < bCnt; bi++)
+                        {
+                            var tr = baseSeq.Tracks[bi];
+                            if (!tr.HasKeys()) continue;
+                            var bName = bSkel.FinalRefBoneInfo[bi].Name.Text;
+                            var bp = bSkel.FinalRefBonePose[bi];
+                            var q = bp.Rotation;
+                            var p = bp.Translation;
+                            var s = bp.Scale3D;
+                            tr.GetBoneTransform(0, baseSeq.NumFrames, ref q, ref p, ref s);
+                            if (tr.KeyQuat.Length > 0) standBaseRot[bName] = q;
+                            if (tr.KeyPos.Length > 0) standBasePos[bName] = p;
+                        }
+                    }
+                }
+                catch { }
+            }
 
             var bonesCI = new Dictionary<string, NodeBuilder>(StringComparer.OrdinalIgnoreCase);
             foreach (var kv in sharedBones)
@@ -3138,8 +3209,10 @@ public static class Program
             for (int b = 0; b < boneCount; b++)
             {
                 var track = seq.Tracks[b];
-                if (!track.HasKeys()) continue;
                 var bName = boneInfos[b].Name.Text;
+                bool hasBaseRot = isRawAdditive && standBaseRot.ContainsKey(bName);
+                bool hasBasePos = isRawAdditive && standBasePos.ContainsKey(bName);
+                if (!track.HasKeys() && !hasBaseRot && !hasBasePos) continue;
                 if (IsBlockedCompanionIdleBoneName(bName)) continue;
                 if (!bonesCI.TryGetValue(bName, out var targetNode)) continue;
 
@@ -3154,13 +3227,18 @@ public static class Program
                 var qAlign = Quaternion.Normalize(Quaternion.Inverse(tgtWorldRest) * srcWorldRest[b]);
                 var qAlignInv = Quaternion.Inverse(qAlign);
 
-                var rotCurve = track.KeyQuat.Length > 0 ? targetNode.UseRotation(clipName) : null;
+                var standQ = standBaseRot.TryGetValue(bName, out var sbq) ? sbq : basePose.Rotation;
+                var standP = standBasePos.TryGetValue(bName, out var sbp) ? sbp : basePose.Translation;
+
+                bool emitRot = track.KeyQuat.Length > 0 || hasBaseRot;
+                var rotCurve = emitRot ? targetNode.UseRotation(clipName) : null;
                 bool allowPos = bName.Equals("pelvis", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("hips", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("cog", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("body_01", StringComparison.OrdinalIgnoreCase)
                     || bName.Equals("root_jnt", StringComparison.OrdinalIgnoreCase);
-                var posCurve = (allowPos && track.KeyPos.Length > 0) ? targetNode.UseTranslation(clipName) : null;
+                bool emitPos = allowPos && (track.KeyPos.Length > 0 || hasBasePos);
+                var posCurve = emitPos ? targetNode.UseTranslation(clipName) : null;
 
                 var rotSamples = rotCurve is not null ? new Quaternion[sampleFrames.Count] : null;
                 var posSamples = posCurve is not null ? new Vector3[sampleFrames.Count] : null;
@@ -3169,10 +3247,30 @@ public static class Program
                 for (int si = 0; si < sampleFrames.Count; si++)
                 {
                     var (f, tSec) = sampleFrames[si];
-                    var q = basePose.Rotation;
-                    var p = basePose.Translation;
-                    var s = basePose.Scale3D;
-                    track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+                    FQuat q;
+                    FVector p;
+                    if (isRawAdditive)
+                    {
+                        var qAdd = FQuat.Identity;
+                        var pAdd = FVector.ZeroVector;
+                        var sAdd = FVector.ZeroVector;
+                        if (track.HasKeys())
+                        {
+                            track.GetBoneTransform(f, numFrames, ref qAdd, ref pAdd, ref sAdd);
+                        }
+                        // Exact UE AAT_LocalSpaceBase composition (FPoseBone.AccumulateWithAdditiveScale):
+                        // fullRot = addRot * baseRot, fullPos = basePos + addPos
+                        q = track.KeyQuat.Length > 0 ? (qAdd * standQ) : standQ;
+                        q.Normalize();
+                        p = track.KeyPos.Length > 0 ? (standP + pAdd) : standP;
+                    }
+                    else
+                    {
+                        q = basePose.Rotation;
+                        p = basePose.Translation;
+                        var s = basePose.Scale3D;
+                        track.GetBoneTransform(f, numFrames, ref q, ref p, ref s);
+                    }
 
                     if (rotCurve is not null)
                     {
@@ -3218,6 +3316,11 @@ public static class Program
                         .FirstOrDefault();
                     if (tSeq is not null)
                     {
+                        bool tailIsRawAdditive = tSeq._hasAdditiveTracks
+                            || (tailOverlayAnim is UAnimSequence tuSeq
+                                && tuSeq.AdditiveAnimType != EAdditiveAnimationType.AAT_None
+                                && !tuSeq.IsValidAdditive());
+
                         var tSkel = tailSet.Skeleton.ReferenceSkeleton;
                         var tInfos = tSkel.FinalRefBoneInfo;
                         var tPoses = tSkel.FinalRefBonePose;
@@ -3241,6 +3344,7 @@ public static class Program
                             if (!bonesCI.TryGetValue(bName, out var targetNode)) continue;
 
                             var basePose = tPoses[b];
+                            var tailStandQ = standBaseRot.TryGetValue(bName, out var tsbq) ? tsbq : basePose.Rotation;
                             var srcLocalRestInv = Quaternion.Inverse(ToGltfQuaternion(basePose.Rotation));
                             var tgtLocalRest = Quaternion.Normalize(targetNode.LocalTransform.Rotation);
                             var tgtWorldRest = GetNodeWorldRotation(targetNode);
@@ -3254,10 +3358,23 @@ public static class Program
                             {
                                 float tSec = sampleFrames[si].TimeSec;
                                 int tf = ((int)MathF.Round(tSec * tFps)) % tNumFrames;
-                                var q = basePose.Rotation;
-                                var p = basePose.Translation;
-                                var s = basePose.Scale3D;
-                                tTrack.GetBoneTransform(tf, tNumFrames, ref q, ref p, ref s);
+                                FQuat q;
+                                if (tailIsRawAdditive)
+                                {
+                                    var qAdd = FQuat.Identity;
+                                    var pAdd = FVector.ZeroVector;
+                                    var sAdd = FVector.ZeroVector;
+                                    tTrack.GetBoneTransform(tf, tNumFrames, ref qAdd, ref pAdd, ref sAdd);
+                                    q = qAdd * tailStandQ;
+                                    q.Normalize();
+                                }
+                                else
+                                {
+                                    q = basePose.Rotation;
+                                    var p = basePose.Translation;
+                                    var s = basePose.Scale3D;
+                                    tTrack.GetBoneTransform(tf, tNumFrames, ref q, ref p, ref s);
+                                }
 
                                 var gq = ToGltfQuaternion(q);
                                 var srcDelta = Quaternion.Normalize(srcLocalRestInv * gq);
