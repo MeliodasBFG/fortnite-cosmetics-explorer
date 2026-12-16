@@ -2872,7 +2872,7 @@ impl Database {
 
         // One-time Sidekick/Companion cache refresh (v1: head/body-locked attach_emote_* accessories,
         // world-aligned delta idle retargeting, default channel variants, VertexCrunch & Hide Element culling)
-        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v2";
+        const TARGET_SIDEKICK_EXPORT_EPOCH: &str = "v4";
         let current_sidekick_epoch: Option<String> = conn
             .query_row(
                 "SELECT value FROM pipeline_state WHERE key = 'sidekick_export_epoch'",
