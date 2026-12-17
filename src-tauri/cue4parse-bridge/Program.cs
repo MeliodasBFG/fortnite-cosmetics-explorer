@@ -1511,7 +1511,7 @@ public static class Program
             variantState,
             outGlbPath,
             lobbyIdleAnim,
-            isCompanion || isGlider,
+            isCompanion || isGlider || isSprite,
             companionBasePoseAnim,
             companionTailAnim,
             companionEmoteAnim,

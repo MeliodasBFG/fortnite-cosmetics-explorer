@@ -1,9 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { Maximize2, Minimize2, RotateCcw, Sparkles, Wind, Zap } from 'lucide-react';
+import { Maximize2, Minimize2, RotateCcw, Sparkles, Video, Wind, Zap } from 'lucide-react';
 import type { CosmeticItem } from '../types/cosmetics';
-import { useViewerFullscreen } from '../hooks/useViewerFullscreen';
+import {
+  matchesConfiguredHotkey,
+  useViewerFullscreen,
+  useViewerHotkeys,
+} from '../hooks/useViewerFullscreen';
+import { StudioCanvasRecorder } from '../three/captureEngine';
 
 interface ContrailViewer3DProps {
   contrail: CosmeticItem;
@@ -304,10 +309,70 @@ function buildSkydiverSilhouette(accentColor: THREE.Color): SkydiverRig {
 export const ContrailViewer3D: React.FC<ContrailViewer3DProps> = ({ contrail, onReplayAudio }) => {
   const containerRef = useRef<HTMLDivElement>(null);
   const mountRef = useRef<HTMLDivElement>(null);
+  const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
+  const recorderRef = useRef<StudioCanvasRecorder | null>(null);
   const [fastDive, setFastDive] = useState(false);
+  const [recording, setRecording] = useState(false);
+  const [savingVideo, setSavingVideo] = useState(false);
   const fastDiveRef = useRef(false);
   const burstRef = useRef(1.0);
   const { isFullscreen, toggleFullscreen } = useViewerFullscreen(containerRef);
+  const { hotkeys: viewerHotkeys, labels: hotkeyLabels } = useViewerHotkeys();
+
+  const handleToggleRecording = async () => {
+    const renderer = rendererRef.current;
+    if (!renderer || savingVideo) return;
+    if (!recording) {
+      try {
+        const rec = new StudioCanvasRecorder();
+        rec.start(renderer.domElement, { fps: 60 });
+        recorderRef.current = rec;
+        setRecording(true);
+      } catch {
+        setRecording(false);
+      }
+    } else {
+      const rec = recorderRef.current;
+      recorderRef.current = null;
+      setRecording(false);
+      if (!rec) return;
+      setSavingVideo(true);
+      try {
+        const result = await rec.stop();
+        const ext = result.mimeType.includes('mp4') ? 'mp4' : 'webm';
+        const safeName = (contrail.name || contrail.id || 'estela').replace(/[^a-zA-Z0-9_-]+/g, '_');
+        const url = URL.createObjectURL(result.blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${safeName}_estela.${ext}`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+      } catch {
+        // user cancelled or save error
+      } finally {
+        setSavingVideo(false);
+      }
+    }
+  };
+
+  const toggleRecordingRef = useRef(handleToggleRecording);
+  toggleRecordingRef.current = handleToggleRecording;
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
+      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
+        e.preventDefault();
+        void toggleRecordingRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewerHotkeys]);
 
   useEffect(() => {
     fastDiveRef.current = fastDive;
@@ -340,6 +405,7 @@ export const ContrailViewer3D: React.FC<ContrailViewer3DProps> = ({ contrail, on
     renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
     renderer.toneMappingExposure = 1.15;
+    rendererRef.current = renderer;
     mount.innerHTML = '';
     mount.appendChild(renderer.domElement);
 
@@ -569,6 +635,7 @@ export const ContrailViewer3D: React.FC<ContrailViewer3DProps> = ({ contrail, on
       particleMat.dispose();
       windGeo.dispose();
       windMat.dispose();
+      rendererRef.current = null;
       renderer.dispose();
     };
   }, [contrail.id, contrail.iconUrl, contrail.smallIconUrl, contrail.name]);
@@ -616,13 +683,29 @@ export const ContrailViewer3D: React.FC<ContrailViewer3DProps> = ({ contrail, on
           </button>
         </div>
 
-        <button
-          onClick={toggleFullscreen}
-          className="p-2 rounded-xl bg-slate-950/80 hover:bg-slate-800/90 border border-slate-700 hover:border-cyan-400 text-slate-200 cursor-pointer backdrop-blur-sm"
-          title={isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa'}
-        >
-          {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            onClick={() => void handleToggleRecording()}
+            disabled={savingVideo}
+            className={`px-2.5 py-1.5 rounded-xl border text-xs font-bold flex items-center gap-1.5 cursor-pointer backdrop-blur-sm transition-all disabled:opacity-60 ${
+              recording
+                ? 'bg-rose-500/30 border-rose-400 text-rose-100 animate-pulse'
+                : 'bg-slate-950/80 border-slate-700 text-slate-200 hover:border-cyan-400'
+            }`}
+            title={`Grabar visor 3D (${hotkeyLabels.recordToggle})`}
+          >
+            <Video className="w-3.5 h-3.5 text-rose-400" />
+            <span>{recording ? 'Detener' : 'Grabar'}</span>
+          </button>
+
+          <button
+            onClick={toggleFullscreen}
+            className="p-2 rounded-xl bg-slate-950/80 hover:bg-slate-800/90 border border-slate-700 hover:border-cyan-400 text-slate-200 cursor-pointer backdrop-blur-sm"
+            title={isFullscreen ? 'Salir de pantalla completa (Esc)' : 'Pantalla completa'}
+          >
+            {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
+          </button>
+        </div>
       </div>
     </div>
   );

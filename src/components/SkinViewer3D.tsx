@@ -1334,16 +1334,16 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
       if (isEditableFocus(e.target)) return;
       const h = skinHotkeysHandlersRef.current;
+      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
+        e.preventDefault();
+        h.toggleRecording();
+        return;
+      }
       if (!h.hasLoadedAsset) return;
 
       if (h.canDeployGlider && matchesConfiguredHotkey(e, viewerHotkeys.gliderRedeploy)) {
         e.preventDefault();
         h.deployGlider();
-        return;
-      }
-      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
-        e.preventDefault();
-        h.toggleRecording();
         return;
       }
       if (matchesConfiguredHotkey(e, viewerHotkeys.replayAction)) {
