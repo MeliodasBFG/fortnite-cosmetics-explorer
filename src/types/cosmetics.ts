@@ -6,6 +6,7 @@ export type NavSection =
   | 'picos'
   | 'accesorios'
   | 'estudio'
+  | 'mapa'
   | 'favoritos'
   | 'actualizaciones'
   | 'configuracion';

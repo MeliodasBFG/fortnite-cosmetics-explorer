@@ -23,6 +23,7 @@ import { SkinsPage } from './pages/SkinsPage';
 import { EmotesPage } from './pages/EmotesPage';
 import { CategoryPage } from './pages/CategoryPage';
 import { StudioPage } from './pages/StudioPage';
+import { MapPage } from './pages/MapPage';
 import { FavoritesPage } from './pages/FavoritesPage';
 import { UpdatesPage } from './pages/UpdatesPage';
 import { SettingsPage } from './pages/SettingsPage';
@@ -486,6 +487,8 @@ export function App() {
               onNotify={pushToast}
             />
           )}
+
+          {activeSection === 'mapa' && <MapPage onNotify={pushToast} />}
 
           {activeSection === 'favoritos' && (
             <FavoritesPage
