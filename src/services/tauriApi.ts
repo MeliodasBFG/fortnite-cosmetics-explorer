@@ -13,10 +13,12 @@ import type {
   BinaryExportResult,
   BuildDiffResult,
   BuildSnapshotSummary,
+  ContentStatusSnapshot,
   CosmeticItem,
   CosmeticVariant,
   CycleOutcome,
   DashboardStats,
+  KeyValidationReport,
   ExportWorkerStatus,
   ExternalCandidate,
   ExternalSearchResult,
@@ -219,6 +221,46 @@ export const tauriApi = {
 
   applyManualAesKey: (mainKey: string): Promise<PipelineStatus> =>
     invoke('apply_manual_aes_key', { mainKey }),
+
+  validateAesKeyDiagnostics: (
+    mainKey?: string | null,
+    keyBuild?: string | null
+  ): Promise<KeyValidationReport> =>
+    invoke('validate_aes_key_diagnostics', {
+      mainKey: mainKey ?? null,
+      keyBuild: keyBuild ?? null,
+    }),
+
+  getContentStatus: (
+    buildOverride?: string | null,
+    cacheWarnLimitMb?: number | null
+  ): Promise<ContentStatusSnapshot> =>
+    invoke('get_content_status', {
+      buildOverride: buildOverride ?? null,
+      cacheWarnLimitMb: cacheWarnLimitMb ?? null,
+    }),
+
+  retryContentPak: (
+    pakName?: string | null,
+    fetchRemoteDynamicKeys = true,
+    buildOverride?: string | null,
+    cacheWarnLimitMb?: number | null
+  ): Promise<ContentStatusSnapshot> =>
+    invoke('retry_content_pak', {
+      pakName: pakName ?? null,
+      fetchRemoteDynamicKeys,
+      buildOverride: buildOverride ?? null,
+      cacheWarnLimitMb: cacheWarnLimitMb ?? null,
+    }),
+
+  clearBuildCacheManual: (
+    build?: string | null,
+    cacheWarnLimitMb?: number | null
+  ): Promise<ContentStatusSnapshot> =>
+    invoke('clear_build_cache_manual', {
+      build: build ?? null,
+      cacheWarnLimitMb: cacheWarnLimitMb ?? null,
+    }),
 
   resolveCosmetic3DModel: (
     cosmeticId: string,

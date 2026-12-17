@@ -1,3 +1,86 @@
+export type PakKeyStatus =
+  | 'VALID'
+  | 'KEY_MISSING'
+  | 'KEY_MALFORMED'
+  | 'KEY_STALE_BUILD'
+  | 'KEY_WRONG'
+  | 'DYNAMIC_KEY_MISSING'
+  | 'DYNAMIC_KEY_WRONG'
+  | 'PAK_NOT_ENCRYPTED'
+  | 'PAK_CORRUPT';
+
+export interface PakValidationEntry {
+  pakName: string;
+  pakPath: string;
+  status: PakKeyStatus;
+  guid: string;
+  encryptedIndex: boolean;
+  isWitness: boolean;
+  message: string;
+}
+
+export interface KeyValidationReport {
+  globalStatus: PakKeyStatus;
+  globalMessage: string;
+  localBuild: string | null;
+  keyBuild: string | null;
+  keyPrefix: string | null;
+  witnessPak: string | null;
+  validCount: number;
+  unencryptedCount: number;
+  failedCount: number;
+  totalPaks: number;
+  paks: PakValidationEntry[];
+  textReport: string;
+}
+
+export type AppContentMode = 'OK' | 'DEGRADADO' | 'ERROR';
+
+export interface PakResolutionOutcome {
+  pakName: string;
+  pakPath: string;
+  guid: string;
+  status: PakKeyStatus;
+  keySource: string | null;
+  canMount: boolean;
+  isWitness: boolean;
+  message: string;
+}
+
+export interface BuildCacheSummary {
+  build: string;
+  manifestValid: boolean;
+  validationReason: string | null;
+  keyHashShort: string | null;
+  updatedAt: string | null;
+  okAssets: number;
+  failedAssets: number;
+  totalSizeBytes: number;
+  pakGuids: string[];
+  exceedsWarnLimit: boolean;
+}
+
+export interface ContentStatusSnapshot {
+  mode: AppContentMode;
+  reason: string;
+  selectedBuild: string | null;
+  localBuild: string | null;
+  hasValidKey: boolean;
+  hasValidCache: boolean;
+  canUse3dViewer: boolean;
+  totalPaks: number;
+  validPaks: number;
+  unencryptedPaks: number;
+  missingDynamicKeyPaks: number;
+  wrongDynamicKeyPaks: number;
+  wrongMainKeyPaks: number;
+  corruptPaks: number;
+  dynamicKeysStored: number;
+  cacheWarnLimitBytes: number;
+  paks: PakResolutionOutcome[];
+  cachedBuilds: BuildCacheSummary[];
+}
+
 export type NavSection =
   | 'inicio'
   | 'skins'

@@ -17,6 +17,8 @@ import {
   Activity,
   Keyboard,
   KeyRound,
+  Copy,
+  Trash2,
   DownloadCloud,
   GitBranch,
   Loader2,
@@ -35,8 +37,11 @@ import {
   type AppSettings,
   type AppUpdateInfo,
   type AppUpdateProgressEvent,
+  type ContentStatusSnapshot,
   type DashboardStats,
   type FortniteInstallation,
+  type KeyValidationReport,
+  type PakKeyStatus,
   type PipelineStatus,
   type StorageInfo,
 } from '../types/cosmetics';
@@ -78,6 +83,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [localAppUpdate, setLocalAppUpdate] = useState<AppUpdateInfo | null>(appUpdateInfo);
   const [manualAesKey, setManualAesKey] = useState('');
   const [applyingManualAes, setApplyingManualAes] = useState(false);
+  const [keyValidationReport, setKeyValidationReport] = useState<KeyValidationReport | null>(null);
+  const [validatingKeys, setValidatingKeys] = useState(false);
+  const [contentStatus, setContentStatus] = useState<ContentStatusSnapshot | null>(null);
+  const [selectedCacheBuild, setSelectedCacheBuild] = useState<string>('');
+  const [cacheWarnLimitMb, setCacheWarnLimitMb] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('fn_cache_warn_limit_mb'));
+      return Number.isFinite(saved) && saved >= 100 ? saved : 5120;
+    } catch {
+      return 5120;
+    }
+  });
+  const [retryingPak, setRetryingPak] = useState<string | null>(null);
+  const [clearingCache, setClearingCache] = useState(false);
   const [viewerHotkeys, setViewerHotkeysState] = useState<ViewerHotkeysMap>(() =>
     getAllViewerHotkeys()
   );
@@ -116,11 +135,104 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     return () => window.removeEventListener('keydown', onCaptureKey, { capture: true });
   }, [capturingAction, onNotify]);
 
+  const loadContentStatus = async (buildOverride?: string | null, limitMb = cacheWarnLimitMb) => {
+    try {
+      const snap = await tauriApi.getContentStatus(buildOverride ?? (selectedCacheBuild || null), limitMb);
+      setContentStatus(snap);
+      if (!selectedCacheBuild && snap.selectedBuild) {
+        setSelectedCacheBuild(snap.selectedBuild);
+      }
+    } catch {
+      // non-blocking
+    }
+  };
+
+  const handleRetryContentPak = async (pakName?: string | null) => {
+    setRetryingPak(pakName ?? '__all__');
+    try {
+      const snap = await tauriApi.retryContentPak(
+        pakName ?? null,
+        true,
+        selectedCacheBuild || null,
+        cacheWarnLimitMb
+      );
+      setContentStatus(snap);
+      onNotify(
+        pakName ? `Pak reintentado: ${pakName}` : 'Paks y dynamicKeys reintentados',
+        `${snap.validPaks} válidos · ${snap.missingDynamicKeyPaks} sin dynamicKey · ${snap.corruptPaks} corruptos`,
+        snap.mode === 'ERROR' ? 'error' : 'info'
+      );
+    } catch (err) {
+      onNotify('Error reintentando pak', String(err), 'error');
+    } finally {
+      setRetryingPak(null);
+    }
+  };
+
+  const handleClearBuildCache = async (buildToClear?: string | null) => {
+    setClearingCache(true);
+    try {
+      const snap = await tauriApi.clearBuildCacheManual(buildToClear ?? null, cacheWarnLimitMb);
+      setContentStatus(snap);
+      onNotify(
+        buildToClear ? `Caché borrada (${buildToClear})` : 'Todas las cachés borradas',
+        'Limpieza manual completada.',
+        'success'
+      );
+    } catch (err) {
+      onNotify('Error borrando caché', String(err), 'error');
+    } finally {
+      setClearingCache(false);
+    }
+  };
+
   const loadAll = () => {
     tauriApi.getSettings().then(setSettings).catch(() => {});
     tauriApi.getStorageInfo().then(setStorage).catch(() => {});
     tauriApi.getPipelineStatus().then(setPipelineStatus).catch(() => {});
     tauriApi.getGithubUpdateRepo().then(setGithubRepo).catch(() => {});
+    void loadContentStatus();
+  };
+
+  const handleRunKeyValidation = async (overrideKey?: string) => {
+    setValidatingKeys(true);
+    try {
+      const keyToTest = (overrideKey ?? manualAesKey).trim() || null;
+      const report = await tauriApi.validateAesKeyDiagnostics(keyToTest, null);
+      setKeyValidationReport(report);
+    } catch (err) {
+      onNotify('Error validando clave AES', String(err), 'error');
+    } finally {
+      setValidatingKeys(false);
+    }
+  };
+
+  const handleCopyValidationReport = async () => {
+    if (!keyValidationReport?.textReport) return;
+    try {
+      await navigator.clipboard.writeText(keyValidationReport.textReport);
+      onNotify(
+        'Informe copiado',
+        'Se ha copiado el informe completo de validación AES al portapapeles.',
+        'success'
+      );
+    } catch (err) {
+      onNotify('Error copiando informe', String(err), 'error');
+    }
+  };
+
+  const statusBadgeClass = (st: PakKeyStatus): string => {
+    switch (st) {
+      case 'VALID':
+        return 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40';
+      case 'PAK_NOT_ENCRYPTED':
+        return 'bg-cyan-500/20 text-cyan-200 border-cyan-500/40';
+      case 'DYNAMIC_KEY_MISSING':
+      case 'KEY_STALE_BUILD':
+        return 'bg-amber-500/20 text-amber-200 border-amber-500/40';
+      default:
+        return 'bg-rose-500/20 text-rose-200 border-rose-500/40';
+    }
   };
 
   const handleApplyManualAes = async () => {
@@ -137,8 +249,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         'success'
       );
       onSettingsSaved();
+      void handleRunKeyValidation('');
     } catch (err) {
       onNotify('Clave AES rechazada', String(err), 'error');
+      void handleRunKeyValidation(trimmed);
     } finally {
       setApplyingManualAes(false);
     }
@@ -686,6 +800,310 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <span>{applyingManualAes ? 'Validando…' : 'Validar y aplicar'}</span>
                 </button>
               </div>
+
+              {/* Panel: Validación de clave */}
+              <div className="mt-3 pt-3 border-t border-slate-800/90 space-y-2.5">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-slate-200">Validación de clave</span>
+                    {keyValidationReport && (
+                      <span
+                        className={`px-2 py-0.5 rounded-md border text-[11px] font-mono font-bold ${statusBadgeClass(keyValidationReport.globalStatus)}`}
+                      >
+                        {keyValidationReport.globalStatus}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleRunKeyValidation()}
+                      disabled={validatingKeys}
+                      className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 text-cyan-400 ${validatingKeys ? 'animate-spin' : ''}`} />
+                      <span>Revalidar</span>
+                    </button>
+                    {keyValidationReport && (
+                      <button
+                        type="button"
+                        onClick={() => void handleCopyValidationReport()}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Copy className="w-3.5 h-3.5 text-cyan-400" />
+                        <span>Copiar informe</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {keyValidationReport && (
+                  <div className="space-y-2">
+                    <div className="p-2.5 rounded-lg bg-slate-900/90 border border-slate-800 text-slate-200 space-y-1">
+                      <div className="font-semibold">{keyValidationReport.globalMessage}</div>
+                      <div className="text-[11px] text-slate-400 font-mono flex items-center gap-3 flex-wrap">
+                        <span>Build local: {keyValidationReport.localBuild ?? 'N/D'}</span>
+                        <span>Build clave: {keyValidationReport.keyBuild ?? 'N/D'}</span>
+                        <span>Prefijo: {keyValidationReport.keyPrefix ?? 'ninguno'}</span>
+                        <span>
+                          Paks: {keyValidationReport.totalPaks} ({keyValidationReport.validCount} válidos,{' '}
+                          {keyValidationReport.unencryptedCount} sin cifrar,{' '}
+                          {keyValidationReport.failedCount} con fallo)
+                        </span>
+                      </div>
+                    </div>
+
+                    {keyValidationReport.paks.length > 0 && (
+                      <div className="max-h-56 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/90">
+                        <table className="w-full text-left text-[11px]">
+                          <thead className="bg-slate-900/90 text-slate-400 sticky top-0">
+                            <tr>
+                              <th className="px-2.5 py-1.5 font-semibold">Pak</th>
+                              <th className="px-2.5 py-1.5 font-semibold">Estado</th>
+                              <th className="px-2.5 py-1.5 font-semibold">GUID</th>
+                              <th className="px-2.5 py-1.5 font-semibold">Detalle</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70">
+                            {keyValidationReport.paks.map((p) => (
+                              <tr key={p.pakPath} className="hover:bg-slate-900/50">
+                                <td className="px-2.5 py-1.5 font-mono text-slate-200 whitespace-nowrap">
+                                  {p.pakName}
+                                  {p.isWitness && (
+                                    <span className="ml-1.5 px-1 py-0.2 rounded bg-cyan-500/20 text-cyan-300 text-[10px]">
+                                      testigo
+                                    </span>
+                                  )}
+                                </td>
+                                <td className="px-2.5 py-1.5 whitespace-nowrap">
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${statusBadgeClass(p.status)}`}
+                                  >
+                                    {p.status}
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-1.5 font-mono text-slate-400 whitespace-nowrap">
+                                  {p.guid.slice(0, 12)}…
+                                </td>
+                                <td className="px-2.5 py-1.5 text-slate-300">{p.message}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* Panel: Estado de contenido (Modo degradado + Caché por build + DynamicKeys por GUID) */}
+              {contentStatus && (
+                <div className="mt-3 pt-3 border-t border-slate-800/90 space-y-3">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-slate-200">Estado de contenido</span>
+                      <span
+                        className={`px-2 py-0.5 rounded-md border text-[11px] font-mono font-bold ${
+                          contentStatus.mode === 'OK'
+                            ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                            : contentStatus.mode === 'DEGRADADO'
+                              ? 'bg-amber-500/20 text-amber-200 border-amber-500/40'
+                              : 'bg-rose-500/20 text-rose-200 border-rose-500/40'
+                        }`}
+                      >
+                        {contentStatus.mode}
+                      </span>
+                    </div>
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => void handleRetryContentPak(null)}
+                        disabled={retryingPak !== null}
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 text-cyan-400 ${retryingPak === '__all__' ? 'animate-spin' : ''}`}
+                        />
+                        <span>Reintentar todos</span>
+                      </button>
+                      <a
+                        href="https://fnlookup.github.io/aes/"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                      >
+                        <span>Abrir fnlookup</span>
+                      </a>
+                    </div>
+                  </div>
+
+                  <p className="text-[11px] text-slate-300">{contentStatus.reason}</p>
+
+                  {/* Counters */}
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Paks válidos</div>
+                      <div className="font-mono font-black text-emerald-300 text-sm">
+                        {contentStatus.validPaks + contentStatus.unencryptedPaks}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Omitidos (sin dynamicKey)</div>
+                      <div className="font-mono font-black text-amber-300 text-sm">
+                        {contentStatus.missingDynamicKeyPaks + contentStatus.wrongDynamicKeyPaks}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">Paks corruptos</div>
+                      <div className="font-mono font-black text-rose-300 text-sm">
+                        {contentStatus.corruptPaks}
+                      </div>
+                    </div>
+                    <div className="p-2 rounded-lg bg-slate-900/90 border border-slate-800">
+                      <div className="text-[10px] text-slate-400">DynamicKeys (keys.db)</div>
+                      <div className="font-mono font-black text-cyan-300 text-sm">
+                        {contentStatus.dynamicKeysStored}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Build selector + cache status + manual cleanup */}
+                  <div className="p-2.5 rounded-lg bg-slate-900/70 border border-slate-800 space-y-2">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="text-xs font-semibold text-slate-200">Build:</span>
+                        <select
+                          value={selectedCacheBuild || contentStatus.selectedBuild || ''}
+                          onChange={(e) => {
+                            const nextBuild = e.target.value;
+                            setSelectedCacheBuild(nextBuild);
+                            void loadContentStatus(nextBuild, cacheWarnLimitMb);
+                          }}
+                          className="px-2.5 py-1 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-slate-100"
+                        >
+                          {Array.from(
+                            new Set([
+                              ...(contentStatus.localBuild ? [contentStatus.localBuild] : []),
+                              ...contentStatus.cachedBuilds.map((b) => b.build),
+                            ])
+                          ).map((b) => {
+                            const cachedInfo = contentStatus.cachedBuilds.find((cb) => cb.build === b);
+                            return (
+                              <option key={b} value={b}>
+                                {b} — Caché: {cachedInfo?.manifestValid ? 'Sí' : 'No'}
+                              </option>
+                            );
+                          })}
+                        </select>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[11px] font-bold border ${
+                            contentStatus.hasValidCache
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : 'bg-slate-800 text-slate-400 border-slate-700'
+                          }`}
+                        >
+                          Caché disponible: {contentStatus.hasValidCache ? 'Sí' : 'No'}
+                        </span>
+                      </div>
+
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <label className="text-[11px] text-slate-400 flex items-center gap-1">
+                          <span>Aviso límite (MB):</span>
+                          <input
+                            type="number"
+                            min={100}
+                            step={256}
+                            value={cacheWarnLimitMb}
+                            onChange={(e) => {
+                              const v = Math.max(100, Number(e.target.value) || 5120);
+                              setCacheWarnLimitMb(v);
+                              try {
+                                window.localStorage.setItem('fn_cache_warn_limit_mb', String(v));
+                              } catch {
+                                // ignore
+                              }
+                              void loadContentStatus(selectedCacheBuild || null, v);
+                            }}
+                            className="w-20 px-2 py-0.5 rounded bg-slate-950 border border-slate-700 text-xs font-mono text-slate-200"
+                          />
+                        </label>
+                        <button
+                          type="button"
+                          disabled={clearingCache || !(selectedCacheBuild || contentStatus.selectedBuild)}
+                          onClick={() =>
+                            void handleClearBuildCache(selectedCacheBuild || contentStatus.selectedBuild)
+                          }
+                          className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-400/50 text-slate-200 text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-45"
+                        >
+                          <Trash2 className="w-3 h-3 text-rose-400" />
+                          <span>Borrar caché de esta build</span>
+                        </button>
+                        <button
+                          type="button"
+                          disabled={clearingCache || contentStatus.cachedBuilds.length === 0}
+                          onClick={() => void handleClearBuildCache(null)}
+                          className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-rose-500/20 border border-slate-700 hover:border-rose-400/50 text-slate-300 text-[11px] font-semibold cursor-pointer disabled:opacity-45"
+                        >
+                          Borrar todas
+                        </button>
+                      </div>
+                    </div>
+
+                    {contentStatus.cachedBuilds.some((b) => b.exceedsWarnLimit) && (
+                      <div className="text-[11px] text-amber-300 bg-amber-500/10 border border-amber-500/30 rounded px-2.5 py-1.5">
+                        Aviso: una o más cachés superan el límite configurado ({cacheWarnLimitMb} MB).
+                        No se borra automáticamente; usa los botones manuales si deseas liberar espacio.
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Per-pak table with GUID, status, and individual Retry */}
+                  {contentStatus.paks.length > 0 && (
+                    <div className="max-h-60 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950/90">
+                      <table className="w-full text-left text-[11px]">
+                        <thead className="bg-slate-900/90 text-slate-400 sticky top-0">
+                          <tr>
+                            <th className="px-2.5 py-1.5 font-semibold">Pak</th>
+                            <th className="px-2.5 py-1.5 font-semibold">GUID</th>
+                            <th className="px-2.5 py-1.5 font-semibold">Estado</th>
+                            <th className="px-2.5 py-1.5 font-semibold">Acción</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/70">
+                          {contentStatus.paks.map((p) => (
+                            <tr key={p.pakPath} className="hover:bg-slate-900/50">
+                              <td className="px-2.5 py-1.5 font-mono text-slate-200 whitespace-nowrap">
+                                {p.pakName}
+                              </td>
+                              <td className="px-2.5 py-1.5 font-mono text-slate-400 whitespace-nowrap">
+                                {p.guid}
+                              </td>
+                              <td className="px-2.5 py-1.5 whitespace-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border font-mono text-[10px] font-bold ${statusBadgeClass(p.status)}`}
+                                  title={p.message}
+                                >
+                                  {p.status}
+                                </span>
+                              </td>
+                              <td className="px-2.5 py-1.5 whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => void handleRetryContentPak(p.pakName)}
+                                  disabled={retryingPak !== null}
+                                  className="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] font-semibold text-cyan-200 cursor-pointer disabled:opacity-45"
+                                >
+                                  {retryingPak === p.pakName ? '…' : 'Reintentar'}
+                                </button>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Offline Mode */}

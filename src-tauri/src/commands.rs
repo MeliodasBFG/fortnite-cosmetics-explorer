@@ -811,6 +811,66 @@ pub async fn trigger_pipeline_resolve(
     Ok(outcome)
 }
 
+#[tauri::command]
+pub fn validate_aes_key_diagnostics(
+    state: State<'_, AppState>,
+    main_key: Option<String>,
+    key_build: Option<String>,
+) -> Result<crate::pipeline::pak_key_diagnostics::KeyValidationReport, String> {
+    let mut overrides = BuildDetectionOverrides::default();
+    overrides.game_dir = state.env_config.game_dir.clone();
+    if overrides.game_dir.is_none() {
+        if let Ok(settings) = state.db.get_settings() {
+            if let Some(manual) = settings.manual_fortnite_path {
+                if !manual.trim().is_empty() {
+                    overrides.game_dir = Some(PathBuf::from(manual));
+                }
+            }
+        }
+    }
+
+    let detector = BuildDetector::new(state.logger.clone());
+    let detected = detector.detect(&overrides).ok_or_else(|| {
+        "No se detectó la instalación local de Fortnite para validar la clave.".to_string()
+    })?;
+
+    let adapter = ConfigAdapter::new(
+        state.env_config.config_path.clone(),
+        Some(Arc::clone(&state.db)),
+        state.logger.clone(),
+    );
+    let current_cfg = adapter.read_current().ok().flatten();
+
+    let effective_key = main_key
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| current_cfg.as_ref().map(|c| c.main_key.clone()));
+    let effective_key_build = key_build
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| current_cfg.as_ref().map(|c| c.build.clone()));
+    let dynamic_keys = current_cfg
+        .as_ref()
+        .map(|c| c.dynamic_keys.clone())
+        .unwrap_or_default();
+
+    let game_dir = detected
+        .paks_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap_or(&detected.paks_dir);
+
+    Ok(crate::pipeline::pak_key_diagnostics::run_pak_key_diagnostics(
+        game_dir,
+        &detected.paks_dir,
+        effective_key.as_deref(),
+        effective_key_build.as_deref(),
+        &dynamic_keys,
+        &state.logger,
+    ))
+}
+
 /// Validates a user-pasted 64-hex main AES key against the installed Fortnite `.pak` files
 /// via `KeyValidator` + `MappingsResolver`, and atomically publishes it via `ConfigAdapter`.
 /// Never bypasses `KeyValidator`: invalid keys are rejected without modifying config.
@@ -862,18 +922,40 @@ pub async fn apply_manual_aes_key(
         fetched_at: chrono::Utc::now().to_rfc3339(),
     };
 
+    let game_dir = detected
+        .paks_dir
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .unwrap_or(&detected.paks_dir);
+    let pre_diag = crate::pipeline::pak_key_diagnostics::run_pak_key_diagnostics(
+        game_dir,
+        &detected.paks_dir,
+        Some(&bundle.main_key),
+        None,
+        &bundle.dynamic_keys,
+        &state.logger,
+    );
+    if matches!(
+        pre_diag.global_status,
+        crate::pipeline::pak_key_diagnostics::PakKeyStatus::KeyMissing
+            | crate::pipeline::pak_key_diagnostics::PakKeyStatus::KeyMalformed
+            | crate::pipeline::pak_key_diagnostics::PakKeyStatus::KeyStaleBuild
+            | crate::pipeline::pak_key_diagnostics::PakKeyStatus::KeyWrong
+    ) {
+        return Err(format!(
+            "[{}] {}",
+            pre_diag.global_status.as_code(),
+            pre_diag.global_message
+        ));
+    }
+
     let validator = crate::pipeline::key_validator::KeyValidator::new(
         Arc::clone(&state.cue4parse_backend),
         state.logger.clone(),
     );
     let validated_key = validator
-        .validate(&detected, &bundle)
-        .map_err(|e| {
-            format!(
-                "La clave AES no descifra los archivos .pak de tu Fortnite ({}): {}",
-                detected.build, e
-            )
-        })?;
+        .validate(&detected, &bundle)?;
 
     let transport = AppReqwestTransport(Arc::new(ReqwestTransport::new()?));
     let http = crate::pipeline::http_client::ResilientHttpClient::new(
@@ -914,10 +996,213 @@ pub async fn apply_manual_aes_key(
         &bundle,
     );
 
+    let keys_db_path = state
+        .db_path
+        .parent()
+        .map(|p| p.join("keys.db"))
+        .unwrap_or_else(|| PathBuf::from("keys.db"));
+    if let Ok(dyn_store) = crate::pipeline::dynamic_keys_store::DynamicKeysStore::open(keys_db_path) {
+        let _ = dyn_store.upsert_many(&bundle.build, &bundle.dynamic_keys, &bundle.provider);
+    }
+
     let orchestrator = build_orchestrator(&state)?;
     let status = orchestrator.status();
     let _ = app.emit("pipeline-resolved", &status);
     Ok(status)
+}
+
+fn open_keys_store(state: &AppState) -> Result<crate::pipeline::dynamic_keys_store::DynamicKeysStore, String> {
+    let keys_db_path = state
+        .db_path
+        .parent()
+        .map(|p| p.join("keys.db"))
+        .unwrap_or_else(|| PathBuf::from("keys.db"));
+    crate::pipeline::dynamic_keys_store::DynamicKeysStore::open(keys_db_path)
+}
+
+fn detect_game_dirs(state: &AppState) -> (Option<crate::pipeline::build_detector::DetectedBuild>, Option<PathBuf>) {
+    let mut overrides = BuildDetectionOverrides::default();
+    overrides.game_dir = state.env_config.game_dir.clone();
+    if overrides.game_dir.is_none() {
+        if let Ok(settings) = state.db.get_settings() {
+            if let Some(manual) = settings.manual_fortnite_path {
+                if !manual.trim().is_empty() {
+                    overrides.game_dir = Some(PathBuf::from(manual));
+                }
+            }
+        }
+    }
+    let detector = BuildDetector::new(state.logger.clone());
+    let detected = detector.detect(&overrides);
+    let game_dir = detected.as_ref().and_then(|d| {
+        d.paks_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(Path::to_path_buf)
+    });
+    (detected, game_dir)
+}
+
+#[tauri::command]
+pub fn get_content_status(
+    state: State<'_, AppState>,
+    build_override: Option<String>,
+    cache_warn_limit_mb: Option<u64>,
+) -> Result<crate::pipeline::content_state::ContentStatusSnapshot, String> {
+    let (detected, game_dir) = detect_game_dirs(&state);
+    let adapter = ConfigAdapter::new(
+        state.env_config.config_path.clone(),
+        Some(Arc::clone(&state.db)),
+        state.logger.clone(),
+    );
+    let current_cfg = adapter.read_current().ok().flatten();
+    let dyn_store = open_keys_store(&state)?;
+    if let Some(ref cfg) = current_cfg {
+        let _ = dyn_store.upsert_many(&cfg.build, &cfg.dynamic_keys, &cfg.provider);
+    }
+
+    let mut cache = crate::pipeline::build_cache::BuildAssetCache::new(
+        state.env_config.cache_dir.clone(),
+    );
+    if let Some(mb) = cache_warn_limit_mb.filter(|&m| m > 0) {
+        cache = cache.with_warn_limit(mb.saturating_mul(1024 * 1024));
+    }
+
+    let main_key_for_eval = current_cfg.as_ref().map(|c| c.main_key.as_str());
+    Ok(crate::pipeline::content_state::compute_content_status(
+        game_dir.as_deref(),
+        detected.as_ref().map(|d| d.paks_dir.as_path()),
+        build_override.as_deref(),
+        main_key_for_eval,
+        &cache,
+        &dyn_store,
+    ))
+}
+
+/// Refreshes `dynamicKeys` from already-integrated APIs (`fortnite-api.com` & `uedb.dev`) into `keys.db`
+/// indexed by normalized GUID, and re-evaluates either a specific pak or all paks.
+#[tauri::command]
+pub async fn retry_content_pak(
+    state: State<'_, AppState>,
+    pak_name: Option<String>,
+    fetch_remote_dynamic_keys: Option<bool>,
+    build_override: Option<String>,
+    cache_warn_limit_mb: Option<u64>,
+) -> Result<crate::pipeline::content_state::ContentStatusSnapshot, String> {
+    let (detected, game_dir) = detect_game_dirs(&state);
+    let dyn_store = open_keys_store(&state)?;
+    let target_build = build_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| detected.as_ref().map(|d| d.build.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+
+    if fetch_remote_dynamic_keys.unwrap_or(true) {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(state.env_config.http_timeout_ms))
+            .user_agent("FortniteCosmeticsExplorer/1.1")
+            .build()
+            .ok();
+        if let Some(http) = client {
+            // 1. fortnite-api.com/v2/aes?keyFormat=hex (pakGuid + key)
+            if let Ok(resp) = http
+                .get(crate::pipeline::key_resolver::DEFAULT_FORTNITE_API_AES_URL)
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let api_build = json
+                        .get("data")
+                        .and_then(|d| d.get("build"))
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::pipeline::build_detector::extract_build_version)
+                        .unwrap_or_else(|| target_build.clone());
+                    if let Some(arr) = json
+                        .get("data")
+                        .and_then(|d| d.get("dynamicKeys"))
+                        .and_then(|v| v.as_array())
+                    {
+                        for item in arr {
+                            let guid = item.get("pakGuid").and_then(|v| v.as_str()).unwrap_or("");
+                            let key = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let _ = dyn_store.upsert_key(&api_build, guid, key, "fortnite_api");
+                        }
+                    }
+                }
+            }
+            // 2. uedb.dev/svc/api/v1/fortnite/aes (guid + key)
+            if let Ok(resp) = http
+                .get(crate::pipeline::key_resolver::DEFAULT_UEDB_DEV_AES_URL)
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let api_build = json
+                        .get("version")
+                        .or_else(|| json.get("build"))
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::pipeline::build_detector::extract_build_version)
+                        .unwrap_or_else(|| target_build.clone());
+                    if let Some(arr) = json.get("dynamicKeys").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let guid = item
+                                .get("guid")
+                                .or_else(|| item.get("pakGuid"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            let key = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                            let _ = dyn_store.upsert_key(&api_build, guid, key, "uedb_dev");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = pak_name; // Evaluated as part of the full non-blocking summary
+    let adapter = ConfigAdapter::new(
+        state.env_config.config_path.clone(),
+        Some(Arc::clone(&state.db)),
+        state.logger.clone(),
+    );
+    let current_cfg = adapter.read_current().ok().flatten();
+    let mut cache = crate::pipeline::build_cache::BuildAssetCache::new(
+        state.env_config.cache_dir.clone(),
+    );
+    if let Some(mb) = cache_warn_limit_mb.filter(|&m| m > 0) {
+        cache = cache.with_warn_limit(mb.saturating_mul(1024 * 1024));
+    }
+
+    Ok(crate::pipeline::content_state::compute_content_status(
+        game_dir.as_deref(),
+        detected.as_ref().map(|d| d.paks_dir.as_path()),
+        build_override.as_deref(),
+        current_cfg.as_ref().map(|c| c.main_key.as_str()),
+        &cache,
+        &dyn_store,
+    ))
+}
+
+/// Strictly manual cache cleanup: clears ONE build (`Some(build)`) or ALL cached builds (`None`).
+/// Never runs automatically.
+#[tauri::command]
+pub fn clear_build_cache_manual(
+    state: State<'_, AppState>,
+    build: Option<String>,
+    cache_warn_limit_mb: Option<u64>,
+) -> Result<crate::pipeline::content_state::ContentStatusSnapshot, String> {
+    let cache = crate::pipeline::build_cache::BuildAssetCache::new(
+        state.env_config.cache_dir.clone(),
+    );
+    if let Some(ref b) = build.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        cache.clear_build(b)?;
+    } else {
+        cache.clear_all_builds()?;
+    }
+    get_content_status(state, None, cache_warn_limit_mb)
 }
 
 /// Hard-priority 3D model resolution for the UI viewers.
@@ -973,6 +1258,14 @@ pub fn resolve_cosmetic_3d_model(
     } else {
         cosmetic.modelability.as_str()
     };
+    let has_valid_build_cache = detected
+        .as_ref()
+        .map(|d| {
+            crate::pipeline::build_cache::BuildAssetCache::new(state.env_config.cache_dir.clone())
+                .has_valid_cache_for_build(&d.build)
+        })
+        .unwrap_or(false);
+
     if modelability != crate::pipeline::game_inventory::MODELABILITY_NON_MODELABLE
         && cosmetic
             .mesh_asset_path
@@ -980,7 +1273,7 @@ pub fn resolve_cosmetic_3d_model(
             .map(|s| s.trim().is_empty())
             .unwrap_or(true)
         && detected.is_some()
-        && parser_cfg.is_some()
+        && (parser_cfg.is_some() || has_valid_build_cache)
     {
         let fallback_game_ref = cosmetic
             .game_asset_path
@@ -1017,7 +1310,20 @@ pub fn resolve_cosmetic_3d_model(
         .unwrap_or(false);
 
     if has_game_mesh && queue_if_missing.unwrap_or(true) {
-        if let (Some(det), Some(cfg)) = (detected, parser_cfg) {
+        if let (Some(det), Some(mut cfg)) = (detected, parser_cfg) {
+            // Merge any build-specific dynamicKeys from keys.db so pakchunk10xx collab cosmetics resolve cleanly!
+            if let Ok(dyn_store) = open_keys_store(&state) {
+                let extra_dks = dyn_store.as_pipeline_dynamic_keys(&det.build);
+                for dk in extra_dks {
+                    if !cfg
+                        .dynamic_keys
+                        .iter()
+                        .any(|e| e.pak_guid.eq_ignore_ascii_case(&dk.pak_guid))
+                    {
+                        cfg.dynamic_keys.push(dk);
+                    }
+                }
+            }
             let queued = state
                 .export_worker
                 .enqueue_background_with_variants(cosmetic.clone(), det.clone(), cfg, tags)

@@ -197,9 +197,25 @@ impl KeyValidator {
         })?;
 
         if !resp.ok || !resp.probe_mounted {
-            let reason = resp.error.unwrap_or_else(|| {
-                "CUE4Parse rejected candidate AES key (decryption or header failure)".to_string()
-            });
+            let game_dir = detected_build
+                .paks_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| p.parent())
+                .unwrap_or(&detected_build.paks_dir);
+            let diag = crate::pipeline::pak_key_diagnostics::run_pak_key_diagnostics(
+                game_dir,
+                &detected_build.paks_dir,
+                Some(&clean_bundle.main_key),
+                Some(&candidate.build),
+                &clean_bundle.dynamic_keys,
+                &self.logger,
+            );
+            let reason = format!(
+                "[{}] {}",
+                diag.global_status.as_code(),
+                diag.global_message
+            );
             self.logger.warn(
                 "key_validation_failed",
                 Some(&detected_build.build),

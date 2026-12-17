@@ -1,5 +1,6 @@
 use crate::database::Database;
 use crate::models::{CosmeticItem, LocalAsset3D, ResolvedModelResult};
+use crate::pipeline::build_cache::BuildAssetCache;
 use crate::pipeline::build_detector::DetectedBuild;
 use crate::pipeline::config_adapter::PublishedParserConfig;
 use crate::pipeline::cue4parse_bridge::{Cue4ParseBackend, ExportGltfRequest};
@@ -171,8 +172,54 @@ impl ModelResolver {
         Ok(invalidated)
     }
 
+    pub fn build_asset_cache(&self) -> BuildAssetCache {
+        let base = if self
+            .config
+            .cache_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|s| s.eq_ignore_ascii_case("models"))
+            .unwrap_or(false)
+        {
+            self.config
+                .cache_root
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| self.config.cache_root.clone())
+        } else {
+            self.config.cache_root.clone()
+        };
+        BuildAssetCache::new(base)
+    }
+
     /// Checks whether `{build, asset_path}` is already exported in Tier 1 on disk.
+    /// First checks the verified per-build `BuildAssetCache` (`<appData>/cache/<build>/manifest.json`),
+    /// which allows viewing cached 3D assets WITHOUT any AES key.
     pub fn check_tier1_disk_cache(&self, build: &str, asset_path: &str) -> Option<PathBuf> {
+        let build_cache = self.build_asset_cache();
+        if let Some(verified) = build_cache.get_verified_asset(build, None, asset_path, None) {
+            return Some(verified);
+        }
+        // Also match build-cache entries stored under `<asset_path>/<exported_filename>`
+        if let crate::pipeline::build_cache::BuildCacheVerification::Valid(manifest) =
+            build_cache.verify_build_cache(build)
+        {
+            let prefix = format!(
+                "{}/",
+                crate::pipeline::build_cache::sanitize_relative_asset_path(asset_path)
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            );
+            if let Some(entry) = manifest.assets.iter().find(|a| {
+                a.status == crate::pipeline::build_cache::CachedAssetStatus::Ok
+                    && a.relative_path.to_ascii_lowercase().starts_with(&prefix.to_ascii_lowercase())
+            }) {
+                let p = build_cache.asset_disk_path(build, &entry.pak_guid, &entry.relative_path);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
         let dir = tier1_asset_dir(&self.config.cache_root, build, asset_path);
         let manifest_path = dir.join("manifest.json");
         let text = fs::read_to_string(&manifest_path).ok()?;
@@ -344,7 +391,24 @@ impl ModelResolver {
                             &norm_variants,
                         ) {
                             Ok(gltf_path) => {
-                                let path_str = gltf_path.to_string_lossy().to_string();
+                                // Persist atomically in <appData>/cache/<build>/<pakGuid>/<relPath>/<filename> + manifest.json
+                                let bcache = self.build_asset_cache();
+                                let fname = gltf_path
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .unwrap_or("model.glb");
+                                let rel_with_file = format!("{}/{}", cache_key, fname);
+                                let stored_path = bcache
+                                    .store_asset_from_file(
+                                        &det.build,
+                                        "00000000000000000000000000000000",
+                                        &rel_with_file,
+                                        &gltf_path,
+                                        Some(&cfg.main_key),
+                                        None,
+                                    )
+                                    .unwrap_or_else(|_| gltf_path.clone());
+                                let path_str = stored_path.to_string_lossy().to_string();
                                 if norm_variants.is_empty() {
                                     self.record_game_asset_binding(
                                         cosmetic,
@@ -383,6 +447,13 @@ impl ModelResolver {
                                 };
                             }
                             Err(err) => {
+                                let _ = self.build_asset_cache().record_failed_asset(
+                                    &det.build,
+                                    "00000000000000000000000000000000",
+                                    &cache_key,
+                                    Some(&cfg.main_key),
+                                    &err,
+                                );
                                 export_failure_reason = Some(err);
                             }
                         }

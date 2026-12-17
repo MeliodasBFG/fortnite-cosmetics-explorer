@@ -20,6 +20,7 @@ import {
   Wind,
   Video,
   Square,
+  ExternalLink,
   Maximize2,
   Minimize2,
   Disc,
@@ -32,6 +33,7 @@ import {
 } from '../hooks/useViewerFullscreen';
 import {
   getRarityPalette,
+  type ContentStatusSnapshot,
   type CosmeticItem,
   type ExportedAudioTrack,
   type LocalAsset3D,
@@ -104,6 +106,8 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const recorderRef = useRef<StudioCanvasRecorder | null>(null);
   const [recording, setRecording] = useState(false);
   const [savingVideo, setSavingVideo] = useState(false);
+  const [contentStatus, setContentStatus] = useState<ContentStatusSnapshot | null>(null);
+  const [revalidatingKey, setRevalidatingKey] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -139,6 +143,41 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
   const [loadError, setLoadError] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
+
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    tauriApi
+      .getContentStatus()
+      .then((snap) => {
+        if (alive) setContentStatus(snap);
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [skin?.id, retryNonce]);
+
+  const handleDegradedRevalidateKey = async () => {
+    if (!isTauriRuntime()) return;
+    setRevalidatingKey(true);
+    try {
+      await tauriApi.triggerPipelineResolve(true).catch(() => {});
+      const snap = await tauriApi.retryContentPak(null, true);
+      setContentStatus(snap);
+      if (snap.canUse3dViewer) {
+        onNotify?.('Clave AES validada', snap.reason, 'success');
+        setLoadError(null);
+        setRetryNonce((n) => n + 1);
+      } else {
+        onNotify?.('Modo degradado activo', snap.reason, 'info');
+      }
+    } catch (err) {
+      onNotify?.('Error revalidando clave', String(err), 'error');
+    } finally {
+      setRevalidatingKey(false);
+    }
+  };
   const [contextLost, setContextLost] = useState(false);
   const [rendererNonce, setRendererNonce] = useState(0);
   const [hasCompanionEmote, setHasCompanionEmote] = useState(false);
@@ -1645,10 +1684,19 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
             )}
 
             <div className="space-y-1.5">
-              <div className="text-sm font-black uppercase tracking-wider text-amber-300">
+              <div
+                className="text-sm font-black uppercase tracking-wider text-amber-300"
+                title={
+                  contentStatus?.mode === 'DEGRADADO'
+                    ? 'Visor 3D deshabilitado temporalmente: sin clave AES válida ni caché verificada para esta build. Puedes navegar el catálogo y ver los iconos 2D oficiales.'
+                    : undefined
+                }
+              >
                 {isNonModelable
                   ? 'COSMÉTICO 2D (SIN MALLA 3D)'
-                  : 'MODELO 3D DEL JUEGO NO DISPONIBLE'}
+                  : contentStatus?.mode === 'DEGRADADO'
+                    ? 'MODO DEGRADADO — VISOR 3D EN ESPERA DE CLAVE'
+                    : 'MODELO 3D DEL JUEGO NO DISPONIBLE'}
               </div>
               <p className="text-xs text-slate-300 leading-relaxed">
                 {!skin ? (
@@ -1657,6 +1705,11 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
                   <>
                     <strong>{skin.name}</strong> es un cosmético 2D/audio ({skin.typeDisplay}) y no
                     dispone de malla 3D en los archivos del juego.
+                  </>
+                ) : contentStatus?.mode === 'DEGRADADO' ? (
+                  <>
+                    Mostrando el icono 2D oficial de <strong>{skin.name}</strong>.{' '}
+                    {contentStatus.reason}
                   </>
                 ) : (
                   <>
@@ -1675,16 +1728,40 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
 
             {!isNonModelable && skin && (
               <div className="flex items-center justify-center gap-2 flex-wrap pt-1">
-                <button
-                  onClick={() => {
-                    setLoadError(null);
-                    setRetryNonce((n) => n + 1);
-                  }}
-                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-lg cursor-pointer"
-                >
-                  <RefreshCw className="w-4 h-4" />
-                  <span>Extraer modelo desde el juego</span>
-                </button>
+                {contentStatus?.mode === 'DEGRADADO' ? (
+                  <>
+                    <button
+                      onClick={() => void handleDegradedRevalidateKey()}
+                      disabled={revalidatingKey}
+                      className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-lg cursor-pointer disabled:opacity-60"
+                      title="Comprobar si ya hay una clave AES válida o caché disponible para activar el visor 3D"
+                    >
+                      <RefreshCw className={`w-4 h-4 ${revalidatingKey ? 'animate-spin' : ''}`} />
+                      <span>{revalidatingKey ? 'Revalidando…' : 'Revalidar clave'}</span>
+                    </button>
+                    <a
+                      href="https://fnlookup.github.io/aes/"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
+                      title="Abrir fnlookup.github.io/aes para consultar las claves AES publicadas"
+                    >
+                      <ExternalLink className="w-4 h-4 text-cyan-400" />
+                      <span>Abrir fnlookup</span>
+                    </a>
+                  </>
+                ) : (
+                  <button
+                    onClick={() => {
+                      setLoadError(null);
+                      setRetryNonce((n) => n + 1);
+                    }}
+                    className="px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-blue-600 hover:from-cyan-400 hover:to-blue-500 text-slate-950 text-xs font-black flex items-center gap-1.5 shadow-lg cursor-pointer"
+                  >
+                    <RefreshCw className="w-4 h-4" />
+                    <span>Extraer modelo desde el juego</span>
+                  </button>
+                )}
                 <button
                   onClick={handleImportModelDialog}
                   className="px-4 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-600 text-white text-xs font-bold flex items-center gap-1.5 cursor-pointer"
