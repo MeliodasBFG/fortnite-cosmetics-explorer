@@ -7609,6 +7609,14 @@ public static class Program
             var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
             CollectMaterialInstanceChainParams(rawMat, texParams, vecParams, scalarParams);
 
+            // Never bake inherited parent flipbook mouths/eyes onto dedicated Sprite _Unlit eye/glow meshes
+            // (e.g. MI_Sprite_Assassin_Unlit) which would stamp a giant blue smile across the glowing eyes!
+            if (rawMat.Name.Contains("_Sprite_", StringComparison.OrdinalIgnoreCase)
+                && rawMat.Name.Contains("_Unlit", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             bool isDotFlipbookEye = false;
             UTexture? eyeTex = null;
             if (texParams.TryGetValue("FB_EyeFlipbookTexture", out var fbEyeTex))
@@ -8669,6 +8677,43 @@ public static class Program
         }
         catch { }
     }
+    private static void TryApplySpriteGradientTint(
+        UMaterialInterface? rawMat,
+        MaterialBuilder matBuilder)
+    {
+        if (rawMat is not UMaterialInstanceConstant) return;
+        if (!rawMat.Name.Contains("Sprite", StringComparison.OrdinalIgnoreCase)) return;
+        if (rawMat.Name.Contains("_Unlit", StringComparison.OrdinalIgnoreCase)) return;
+        try
+        {
+            var texParams = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+            var vecParams = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+            var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            CollectMaterialInstanceChainParams(rawMat, texParams, vecParams, scalarParams);
+
+            if (!vecParams.TryGetValue("3ColorGradient_ColorA", out var colA)
+                || !vecParams.TryGetValue("3ColorGradient_ColorB", out var colB))
+                return;
+            vecParams.TryGetValue("3ColorGradient_ColorC", out var colC);
+            bool hasC = vecParams.ContainsKey("3ColorGradient_ColorC");
+
+            float lr = hasC ? (colA.R * 0.35f + colB.R * 0.40f + colC.R * 0.25f) : (colA.R * 0.45f + colB.R * 0.55f);
+            float lg = hasC ? (colA.G * 0.35f + colB.G * 0.40f + colC.G * 0.25f) : (colA.G * 0.45f + colB.G * 0.55f);
+            float lb = hasC ? (colA.B * 0.35f + colB.B * 0.40f + colC.B * 0.25f) : (colA.B * 0.45f + colB.B * 0.55f);
+
+            // Only apply if gradient actually tints/darkens away from pure white (1,1,1)
+            if (lr > 0.92f && lg > 0.92f && lb > 0.92f) return;
+
+            static float LinToSrgb(float c)
+            {
+                c = Math.Clamp(c, 0.04f, 1f);
+                return c <= 0.0031308f ? 12.92f * c : 1.055f * MathF.Pow(c, 1f / 2.4f) - 0.055f;
+            }
+            matBuilder.WithBaseColor(new Vector4(LinToSrgb(lr), LinToSrgb(lg), LinToSrgb(lb), 1f));
+        }
+        catch { }
+    }
+
     private static void ApplyMaterialParamPatch(
         MaterialBuilder builder,
         UMaterialInterface? rawMat,
@@ -9858,6 +9903,7 @@ public static class Program
             if (isSkinned && sectionRawMat is not null)
             {
                 TryBakeThinFilmFoilOntoMaterial(sectionRawMat, mat, options);
+                TryApplySpriteGradientTint(sectionRawMat, mat);
             }
 
             // Bake procedural Companion Eye shaders (MI_AnimalEyes_Parent_Global, MI_Companion_Eyes_Parent,
