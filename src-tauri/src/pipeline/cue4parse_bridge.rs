@@ -200,6 +200,44 @@ pub trait Cue4ParseBackend: Send + Sync {
             error: None,
         })
     }
+    fn export_icons(
+        &self,
+        _req: &ExportIconsRequest,
+    ) -> Result<ExportIconsResponse, String> {
+        Ok(ExportIconsResponse {
+            ok: true,
+            icons: std::collections::HashMap::new(),
+            error: None,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IconExportItem {
+    pub id: String,
+    pub asset_path: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExportIconsRequest {
+    pub paks_dir: PathBuf,
+    pub game_version: String,
+    pub main_key: String,
+    pub dynamic_keys: Vec<DynamicAesKey>,
+    pub usmap_path: PathBuf,
+    pub output_dir: PathBuf,
+    pub items: Vec<IconExportItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportIconsResponse {
+    pub ok: bool,
+    #[serde(default)]
+    pub icons: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -330,7 +368,10 @@ impl ProcessCue4ParseBackend {
         dev_candidates.into_iter().find(|p| p.is_file())
     }
 
-    fn invoke<R: for<'de> Deserialize<'de>>(&self, payload: &BridgeRpcPayload<'_>) -> Result<R, String> {
+    fn invoke<P: Serialize, R: for<'de> Deserialize<'de>>(
+        &self,
+        payload: &P,
+    ) -> Result<R, String> {
         let bridge = self.locate_bridge().ok_or_else(|| {
             "CUE4Parse bridge executable/assembly not found (build cue4parse-bridge or set FN_CUE4PARSE_BRIDGE)"
                 .to_string()
@@ -507,6 +548,32 @@ impl Cue4ParseBackend for ProcessCue4ParseBackend {
             asset_path: Some(&req.asset_path),
             output_dir: Some(req.output_dir.to_string_lossy().to_string()),
             variant_tags: None,
+        };
+        self.invoke(&payload)
+    }
+
+    fn export_icons(&self, req: &ExportIconsRequest) -> Result<ExportIconsResponse, String> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct ExportIconsRpcPayload<'a> {
+            command: &'a str,
+            paks_dir: String,
+            game_version: &'a str,
+            main_key: &'a str,
+            dynamic_keys: &'a [DynamicAesKey],
+            usmap_path: Option<String>,
+            output_dir: Option<String>,
+            icon_items: &'a [IconExportItem],
+        }
+        let payload = ExportIconsRpcPayload {
+            command: "export-icons",
+            paks_dir: req.paks_dir.to_string_lossy().to_string(),
+            game_version: &req.game_version,
+            main_key: &req.main_key,
+            dynamic_keys: &req.dynamic_keys,
+            usmap_path: Some(req.usmap_path.to_string_lossy().to_string()),
+            output_dir: Some(req.output_dir.to_string_lossy().to_string()),
+            icon_items: &req.items,
         };
         self.invoke(&payload)
     }

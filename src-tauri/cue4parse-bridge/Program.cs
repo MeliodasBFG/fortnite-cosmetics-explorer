@@ -50,6 +50,11 @@ public sealed record DynamicKeyDto(
     [property: JsonPropertyName("key")] string Key
 );
 
+public sealed record IconExportItemDto(
+    [property: JsonPropertyName("id")] string Id,
+    [property: JsonPropertyName("assetPath")] string AssetPath
+);
+
 public sealed record BridgeRequest(
     [property: JsonPropertyName("command")] string Command,
     [property: JsonPropertyName("paksDir")] string PaksDir,
@@ -60,7 +65,8 @@ public sealed record BridgeRequest(
     [property: JsonPropertyName("usmapPath")] string? UsmapPath,
     [property: JsonPropertyName("assetPath")] string? AssetPath,
     [property: JsonPropertyName("outputDir")] string? OutputDir,
-    [property: JsonPropertyName("variantTags")] List<string>? VariantTags
+    [property: JsonPropertyName("variantTags")] List<string>? VariantTags,
+    [property: JsonPropertyName("iconItems")] List<IconExportItemDto>? IconItems = null
 );
 
 public sealed record CosmeticAssetDto(
@@ -192,6 +198,7 @@ public static class Program
                 "inspect-variants" => HandleInspectVariants(req),
                 "export-gltf" => await HandleExportGltfAsync(req),
                 "export-audio" => HandleExportAudio(req),
+                "export-icons" => HandleExportIcons(req),
                 "inspect-asset" => HandleInspectAsset(req),
                 "audit-companions" => HandleAuditCompanions(req),
                 _ => Fail($"unknown bridge command: {req.Command}")
@@ -681,6 +688,47 @@ public static class Program
         }
         catch { }
         return null;
+    }
+
+    private static int HandleExportIcons(BridgeRequest req)
+    {
+        if (string.IsNullOrWhiteSpace(req.PaksDir) || !Directory.Exists(req.PaksDir))
+            return Fail($"paksDir does not exist: {req.PaksDir}");
+        if (req.IconItems is null || req.IconItems.Count == 0)
+        {
+            WriteJson(new { ok = true, icons = new Dictionary<string, string>() });
+            return 0;
+        }
+
+        using var provider = OpenProvider(req, loadMappings: true, enableOnDemand: false);
+        provider.LoadVirtualPaths();
+
+        var iconsDir = !string.IsNullOrWhiteSpace(req.OutputDir)
+            ? req.OutputDir
+            : Path.Combine(Path.GetTempPath(), "fce_icons");
+        Directory.CreateDirectory(iconsDir);
+        var texOpts = new ExportOptions();
+        var icons = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var item in req.IconItems)
+        {
+            if (string.IsNullOrWhiteSpace(item.Id) || string.IsNullOrWhiteSpace(item.AssetPath))
+                continue;
+            try
+            {
+                var rootObj = LoadRequestedObject(provider, item.AssetPath);
+                if (rootObj is null) continue;
+                var dataUrl = TryExtractCosmeticIconPng(rootObj, item.Id, iconsDir, texOpts);
+                if (!string.IsNullOrWhiteSpace(dataUrl))
+                {
+                    icons[item.Id] = dataUrl;
+                }
+            }
+            catch { }
+        }
+
+        WriteJson(new { ok = true, icons });
+        return 0;
     }
 
     private static int HandleInspectVariants(BridgeRequest req)
@@ -8586,7 +8634,9 @@ public static class Program
         if (uMax <= uMin || vMax <= vMin) return;
 
         // Case 0A: Visor / Screen Flipbook Eyes with UV0 only (Companion_AutoMeow Kyo -> M_AutoMeow_Eyes)
-        if (hTex.TryGetValue("Flipbook.EyesTexture", out var visorEyesTex) && lod.ExtraUvs.Length == 0)
+        if (hTex.TryGetValue("Flipbook.EyesTexture", out var visorEyesTex)
+            && lod.ExtraUvs.Length == 0
+            && (matNameLower.Contains("automeow") || hVec.ContainsKey("Visor_MaskTintColor") || existingImg is null))
         {
             try
             {
@@ -9208,6 +9258,18 @@ public static class Program
             if (isSkinned && sectionRawMat is not null)
             {
                 TryBakeCompanionEyeMaterial(sectionRawMat, mat, lod, section, options, onDilatedEyeBaked);
+            }
+
+            // Hide untextured VFX ribbon/flame-trail meshes (e.g. MI_Character_EmberGown_Flame_Trail_01..05)
+            // so they don't render as opaque white/grey placeholder strips on character skins.
+            if (sectionRawMat is not null && mat.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage is null)
+            {
+                var mnLow = sectionRawMat.Name.ToLowerInvariant();
+                if (mnLow.Contains("flame_trail") || mnLow.Contains("fire_trail") || mnLow.Contains("vfx_trail") || mnLow.Contains("energy_trail"))
+                {
+                    mat.WithBaseColor(new Vector4(1f, 0.55f, 0.15f, 0f))
+                        .WithAlpha(SharpGLTF.Materials.AlphaMode.BLEND);
+                }
             }
 
             // Read UE5 Hide Element 01..06 vertex-color filter (both base material params and

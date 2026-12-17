@@ -268,6 +268,39 @@ impl GameInventoryService {
             .db
             .upsert_game_inventory_batch(&cosmetics, &detected_build.build)?;
 
+        // Automatically extract real official 2D preview icons from local `.pak` files for any
+        // newly discovered cosmetics that do not yet have an `icon_url` (e.g. day-0 patch items
+        // before fortnite-api.com publishes them).
+        if let Ok(missing_icons) = self.db.list_cosmetics_missing_icons(180) {
+            if !missing_icons.is_empty() {
+                let icons_dir = PathBuf::from(&config.usmap_path)
+                    .parent()
+                    .and_then(|p| p.parent())
+                    .map(|p| p.join("icons"))
+                    .unwrap_or_else(|| std::env::temp_dir().join("fce_icons"));
+                let icon_req = crate::pipeline::cue4parse_bridge::ExportIconsRequest {
+                    paks_dir: detected_build.paks_dir.clone(),
+                    game_version: detected_build.expected_ue_version.cue4parse_egame(),
+                    main_key: config.main_key.clone(),
+                    dynamic_keys: config.dynamic_keys.clone(),
+                    usmap_path: PathBuf::from(&config.usmap_path),
+                    output_dir: icons_dir,
+                    items: missing_icons
+                        .into_iter()
+                        .map(|(id, asset_path)| crate::pipeline::cue4parse_bridge::IconExportItem {
+                            id,
+                            asset_path,
+                        })
+                        .collect(),
+                };
+                if let Ok(icon_resp) = self.backend.export_icons(&icon_req) {
+                    if icon_resp.ok && !icon_resp.icons.is_empty() {
+                        let _ = self.db.update_cosmetic_local_icons(&icon_resp.icons);
+                    }
+                }
+            }
+        }
+
         self.logger.info(
             "game_inventory_enumerated",
             Some(&detected_build.build),

@@ -2189,6 +2189,62 @@ impl Database {
         Ok(list)
     }
 
+    /// Lists up to `limit` newest cosmetics that currently have no `icon_url` yet have a local `game_asset_path`.
+    pub fn list_cosmetics_missing_icons(&self, limit: usize) -> Result<Vec<(String, String)>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, game_asset_path
+                 FROM cosmetics
+                 WHERE (icon_url IS NULL OR trim(icon_url) = '')
+                   AND game_asset_path IS NOT NULL
+                   AND trim(game_asset_path) != ''
+                 ORDER BY is_new DESC, rowid DESC
+                 LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for r in rows.flatten() {
+            out.push(r);
+        }
+        Ok(out)
+    }
+
+    /// Persists locally extracted 2D PNG icon data URLs onto cosmetics missing `icon_url`.
+    pub fn update_cosmetic_local_icons(
+        &self,
+        icons: &std::collections::HashMap<String, String>,
+    ) -> Result<usize, String> {
+        if icons.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE cosmetics
+                     SET icon_url = COALESCE(NULLIF(icon_url, ''), ?2),
+                         small_icon_url = COALESCE(NULLIF(small_icon_url, ''), ?2)
+                     WHERE id = ?1",
+                )
+                .map_err(|e| e.to_string())?;
+            for (id, data_url) in icons {
+                if let Ok(n) = stmt.execute(params![id, data_url]) {
+                    updated += n;
+                }
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(updated)
+    }
+
     // --- Unattended Game-First Pipeline Storage (Game Inventory, Enrichment, Keys, Quarantine, Model Cache) ---
 
     /// Upserts ALL cosmetics enumerated strictly from game data tables (`items/Athena`).
