@@ -51,6 +51,11 @@ import {
   type StudioCaptureHandle,
 } from '../three/captureEngine';
 import {
+  isEditableFocus,
+  matchesConfiguredHotkey,
+  useViewerHotkeys,
+} from '../hooks/useViewerFullscreen';
+import {
   StudioViewer3D,
   type StudioBackdropTheme,
   type StudioEmoteSource,
@@ -113,6 +118,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const [loop, setLoop] = useState(true);
   const [speed, setSpeed] = useState(1.0);
   const [restartNonce, setRestartNonce] = useState(0);
+  const { hotkeys: viewerHotkeys, labels: viewerHotkeyLabels } = useViewerHotkeys();
   const [showSkeleton, setShowSkeleton] = useState(false);
   const [showPickaxe, setShowPickaxe] = useState(true);
   const [showGlider, setShowGlider] = useState(true);
@@ -1146,7 +1152,7 @@ export const StudioPage: React.FC<StudioPageProps> = ({
         setRecording(true);
         onNotify(
           'Grabación 3D en curso (60 FPS)',
-          'Capturando tu Taquilla 3D con audio original. Pulsa Detener para exportar a MP4 o WebM.',
+          `Capturando tu Taquilla 3D con audio original. Pulsa "${viewerHotkeyLabels.recordToggle}" o Detener para exportar a MP4 o WebM.`,
           'info'
         );
       } catch (err) {
@@ -1186,6 +1192,51 @@ export const StudioPage: React.FC<StudioPageProps> = ({
   const activeLocker = editingSlot === 'A' ? lockerA : lockerB;
   const activeReport = editingSlot === 'A' ? reportA : reportB;
 
+  const handleStudioReplayAction = () => {
+    const hasDance = activeEmote.mode === 'loaded_asset';
+    const hasSidekick = Boolean(activeLocker.sidekick);
+    if (hasDance) {
+      setRestartNonce((n) => n + 1);
+      setIsPlaying(true);
+      if (audioRef.current && audioRef.current.src) {
+        audioRef.current.currentTime = 0;
+        audioRef.current.play().catch(() => {});
+      }
+    }
+    if (hasSidekick) {
+      triggerSidekickEmote(editingSlot);
+    }
+  };
+
+  const studioHotkeysRef = useRef({
+    toggleRecording: () => {},
+    replayAction: () => {},
+  });
+  studioHotkeysRef.current = {
+    toggleRecording: () => {
+      void handleToggleStudioRecording();
+    },
+    replayAction: handleStudioReplayAction,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (isEditableFocus(e.target)) return;
+      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
+        e.preventDefault();
+        studioHotkeysRef.current.toggleRecording();
+        return;
+      }
+      if (matchesConfiguredHotkey(e, viewerHotkeys.replayAction)) {
+        e.preventDefault();
+        studioHotkeysRef.current.replayAction();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewerHotkeys]);
+
   const lockerSourcesA: StudioLockerSources = {
     backpack: lockerA.backpack,
     pickaxe: lockerA.pickaxe,
@@ -1219,11 +1270,9 @@ export const StudioPage: React.FC<StudioPageProps> = ({
           </button>
 
           <button
-            onClick={() => {
-              setRestartNonce((n) => n + 1);
-              setIsPlaying(true);
-            }}
+            onClick={handleStudioReplayAction}
             className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+            title={`Repetir baile, gesto o gesto de compañero desde el principio (Atajo: ${viewerHotkeyLabels.replayAction})`}
           >
             <RotateCcw className="w-3.5 h-3.5" />
             <span>Repetir</span>

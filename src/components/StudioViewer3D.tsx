@@ -20,7 +20,12 @@ import {
   EyeOff,
   Disc,
 } from 'lucide-react';
-import { useViewerFullscreen } from '../hooks/useViewerFullscreen';
+import {
+  isEditableFocus,
+  matchesConfiguredHotkey,
+  useViewerFullscreen,
+  useViewerHotkeys,
+} from '../hooks/useViewerFullscreen';
 import {
   getRarityPalette,
   type CosmeticItem,
@@ -146,6 +151,7 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     hideHud,
     togglePlatform,
   } = useViewerFullscreen(viewerRootRef);
+  const { hotkeys: viewerHotkeys, labels: viewerHotkeyLabels } = useViewerHotkeys();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -863,6 +869,30 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
     }
   };
 
+  const studioDeployRef = useRef({ deploy: () => {}, active: false });
+  studioDeployRef.current = {
+    deploy: () => {
+      void handleStudioDeployGlider();
+    },
+    active: isGliderShowcaseActive,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (isEditableFocus(e.target)) return;
+      if (
+        studioDeployRef.current.active &&
+        matchesConfiguredHotkey(e, viewerHotkeys.gliderRedeploy)
+      ) {
+        e.preventDefault();
+        studioDeployRef.current.deploy();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewerHotkeys.gliderRedeploy]);
+
   // Trigger Sidekick CompanionEmote or any extra Companion clip (next to Skin OR standalone!)
   const playStandaloneSidekickClip = (clipName: string) => {
     const sMixer = standaloneMixerRef.current;
@@ -1197,10 +1227,13 @@ export const StudioViewer3D: React.FC<StudioViewer3DProps> = ({
               <button
                 onClick={() => void handleStudioDeployGlider()}
                 className="px-2.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/35 to-sky-500/35 hover:from-cyan-500/55 hover:to-sky-500/55 border border-cyan-300/60 text-cyan-50 text-[11px] font-extrabold backdrop-blur-md flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 cursor-pointer whitespace-nowrap transition-all"
-                title="Reproducir animación de despliegue, efectos VFX y sonido original del ala delta"
+                title={`Reproducir animación de despliegue, efectos VFX y sonido original del ala delta (Atajo: ${viewerHotkeyLabels.gliderRedeploy})`}
               >
                 <Wind className="w-3.5 h-3.5 shrink-0 text-cyan-200" />
                 <span>Desplegar ala delta</span>
+                <span className="px-1 py-0.5 rounded bg-slate-950/60 text-[10px] font-mono text-cyan-200 border border-cyan-400/30">
+                  {viewerHotkeyLabels.gliderRedeploy}
+                </span>
               </button>
             )}
             {report && (

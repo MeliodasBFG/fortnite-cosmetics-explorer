@@ -21,10 +21,12 @@ import {
   Loader2,
 } from 'lucide-react';
 import {
-  DEFAULT_VIEWER_EXIT_HOTKEY,
+  DEFAULT_VIEWER_HOTKEYS,
   formatViewerHotkeyLabel,
-  getViewerExitHotkey,
-  setViewerExitHotkey,
+  getAllViewerHotkeys,
+  setViewerHotkey,
+  type ViewerHotkeyAction,
+  type ViewerHotkeysMap,
 } from '../hooks/useViewerFullscreen';
 import {
   formatBytes,
@@ -73,15 +75,23 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [savingRepo, setSavingRepo] = useState(false);
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [localAppUpdate, setLocalAppUpdate] = useState<AppUpdateInfo | null>(appUpdateInfo);
-  const [viewerExitHotkey, setViewerExitHotkeyState] = useState<string>(() => getViewerExitHotkey());
-  const [capturingHotkey, setCapturingHotkey] = useState(false);
+  const [viewerHotkeys, setViewerHotkeysState] = useState<ViewerHotkeysMap>(() =>
+    getAllViewerHotkeys()
+  );
+  const [capturingAction, setCapturingAction] = useState<ViewerHotkeyAction | null>(null);
 
   useEffect(() => {
     if (appUpdateInfo) setLocalAppUpdate(appUpdateInfo);
   }, [appUpdateInfo]);
 
   useEffect(() => {
-    if (!capturingHotkey) return;
+    if (!capturingAction) return;
+    const actionLabels: Record<ViewerHotkeyAction, string> = {
+      exitFullscreen: 'restaurar HUD y salir de pantalla completa',
+      gliderRedeploy: 'redesplegar el ala delta',
+      recordToggle: 'iniciar / detener la grabación del visor 3D',
+      replayAction: 'repetir el gesto, baile o gesto de compañero desde el principio',
+    };
     const onCaptureKey = (e: KeyboardEvent) => {
       e.preventDefault();
       e.stopPropagation();
@@ -89,19 +99,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       if (['Shift', 'Control', 'Alt', 'Meta'].includes(e.key)) {
         return;
       }
-      const nextCode = e.code || e.key || DEFAULT_VIEWER_EXIT_HOTKEY;
-      const saved = setViewerExitHotkey(nextCode);
-      setViewerExitHotkeyState(saved);
-      setCapturingHotkey(false);
+      const nextCode = e.code || e.key || DEFAULT_VIEWER_HOTKEYS[capturingAction];
+      const saved = setViewerHotkey(capturingAction, nextCode);
+      setViewerHotkeysState(getAllViewerHotkeys());
+      setCapturingAction(null);
       onNotify(
         'Tecla del visor 3D actualizada',
-        `Pulsa "${formatViewerHotkeyLabel(saved)}" para restaurar el HUD y salir de pantalla completa.`,
+        `Pulsa "${formatViewerHotkeyLabel(saved)}" para ${actionLabels[capturingAction]}.`,
         'success'
       );
     };
     window.addEventListener('keydown', onCaptureKey, { capture: true });
     return () => window.removeEventListener('keydown', onCaptureKey, { capture: true });
-  }, [capturingHotkey, onNotify]);
+  }, [capturingAction, onNotify]);
 
   const loadAll = () => {
     tauriApi.getSettings().then(setSettings).catch(() => {});
@@ -528,55 +538,90 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
-            {/* 3D Viewer Exit Hotkey (Restore HUD + Minimize Fullscreen) */}
-            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 flex items-center justify-between gap-3 flex-wrap">
-              <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                <Keyboard className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
-                <div>
-                  <div className="font-bold text-slate-200">
-                    Tecla para restaurar HUD y salir de pantalla completa (Visor 3D)
-                  </div>
-                  <div className="text-slate-400 mt-0.5">
-                    Cuando ocultas el HUD o entras en pantalla completa, pulsa esta tecla para
-                    minimizar el visor 3D y mostrar de nuevo toda la información.
-                  </div>
+            {/* 3D Viewer Customizable Hotkeys */}
+            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-3">
+              <div className="flex items-center gap-2">
+                <Keyboard className="w-4 h-4 text-cyan-400 shrink-0" />
+                <div className="font-bold text-slate-200">
+                  Atajos de teclado del Visor 3D (personalizables)
                 </div>
               </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <span className="px-3 py-1.5 rounded-lg bg-slate-900 border border-cyan-500/40 font-mono font-bold text-cyan-300">
-                  {capturingHotkey ? 'Pulsa una tecla...' : formatViewerHotkeyLabel(viewerExitHotkey)}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setCapturingHotkey((v) => !v)}
-                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
-                    capturingHotkey
-                      ? 'bg-amber-500/20 border-amber-400 text-amber-200 animate-pulse'
-                      : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
-                  }`}
-                >
-                  {capturingHotkey ? 'Esperando tecla...' : 'Cambiar tecla'}
-                </button>
-                {viewerExitHotkey !== DEFAULT_VIEWER_EXIT_HOTKEY && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const saved = setViewerExitHotkey(DEFAULT_VIEWER_EXIT_HOTKEY);
-                      setViewerExitHotkeyState(saved);
-                      setCapturingHotkey(false);
-                      onNotify(
-                        'Tecla restablecida',
-                        'Se ha restaurado la tecla por defecto (Esc).',
-                        'info'
-                      );
-                    }}
-                    className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1 cursor-pointer"
-                    title="Restablecer a Esc"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Esc</span>
-                  </button>
-                )}
+              <div className="space-y-2.5">
+                {(
+                  [
+                    {
+                      action: 'exitFullscreen' as ViewerHotkeyAction,
+                      title: 'Restaurar HUD y salir de pantalla completa',
+                      desc: 'Minimiza el visor 3D y muestra de nuevo toda la información cuando ocultas el HUD o estás en pantalla completa.',
+                    },
+                    {
+                      action: 'gliderRedeploy' as ViewerHotkeyAction,
+                      title: 'Redesplegar ala delta',
+                      desc: 'Vuelve a reproducir la animación de despliegue, efectos VFX y sonido original del ala delta en el visor 3D o Estudio.',
+                    },
+                    {
+                      action: 'recordToggle' as ViewerHotkeyAction,
+                      title: 'Iniciar / detener grabación del visor 3D',
+                      desc: 'Pulsa una vez para empezar a grabar el visor 3D en vídeo (MP4/WebM) y vuelve a pulsar la misma tecla para detener y guardar.',
+                    },
+                    {
+                      action: 'replayAction' as ViewerHotkeyAction,
+                      title: 'Repetir gesto, baile o gesto de compañero',
+                      desc: 'Reinicia desde el principio (t = 0) el baile, gesto o gesto de compañero activo junto con sus efectos y audio original.',
+                    },
+                  ] as const
+                ).map(({ action, title, desc }) => {
+                  const currentCode = viewerHotkeys[action];
+                  const defaultCode = DEFAULT_VIEWER_HOTKEYS[action];
+                  const isCapturing = capturingAction === action;
+                  return (
+                    <div
+                      key={action}
+                      className="p-2.5 rounded-lg bg-slate-900/60 border border-slate-800/90 flex items-center justify-between gap-3 flex-wrap"
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="font-semibold text-slate-200">{title}</div>
+                        <div className="text-slate-400 text-[11px] mt-0.5">{desc}</div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className="px-3 py-1.5 rounded-lg bg-slate-950 border border-cyan-500/40 font-mono font-bold text-cyan-300">
+                          {isCapturing ? 'Pulsa una tecla...' : formatViewerHotkeyLabel(currentCode)}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setCapturingAction(isCapturing ? null : action)}
+                          className={`px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition-colors ${
+                            isCapturing
+                              ? 'bg-amber-500/20 border-amber-400 text-amber-200 animate-pulse'
+                              : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+                          }`}
+                        >
+                          {isCapturing ? 'Esperando tecla...' : 'Cambiar tecla'}
+                        </button>
+                        {currentCode !== defaultCode && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setViewerHotkey(action, defaultCode);
+                              setViewerHotkeysState(getAllViewerHotkeys());
+                              setCapturingAction(null);
+                              onNotify(
+                                'Tecla restablecida',
+                                `Se ha restaurado la tecla por defecto (${formatViewerHotkeyLabel(defaultCode)}).`,
+                                'info'
+                              );
+                            }}
+                            className="px-2.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 border border-slate-700 text-slate-300 text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                            title={`Restablecer a ${formatViewerHotkeyLabel(defaultCode)}`}
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            <span>{formatViewerHotkeyLabel(defaultCode)}</span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 

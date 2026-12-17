@@ -4,27 +4,69 @@ export const VIEWER_EXIT_HOTKEY_STORAGE_KEY = 'fn_viewer_exit_hotkey_v1';
 export const DEFAULT_VIEWER_EXIT_HOTKEY = 'Escape';
 const HOTKEY_CHANGED_EVENT = 'fn-viewer-hotkey-changed';
 
-export function getViewerExitHotkey(): string {
+export type ViewerHotkeyAction =
+  | 'exitFullscreen'
+  | 'gliderRedeploy'
+  | 'recordToggle'
+  | 'replayAction';
+
+export const VIEWER_HOTKEY_STORAGE_KEYS: Record<ViewerHotkeyAction, string> = {
+  exitFullscreen: VIEWER_EXIT_HOTKEY_STORAGE_KEY,
+  gliderRedeploy: 'fn_viewer_glider_redeploy_hotkey_v1',
+  recordToggle: 'fn_viewer_record_toggle_hotkey_v1',
+  replayAction: 'fn_viewer_replay_action_hotkey_v1',
+};
+
+export const DEFAULT_VIEWER_HOTKEYS: Record<ViewerHotkeyAction, string> = {
+  exitFullscreen: DEFAULT_VIEWER_EXIT_HOTKEY,
+  gliderRedeploy: 'KeyR',
+  recordToggle: 'F9',
+  replayAction: 'KeyT',
+};
+
+export type ViewerHotkeysMap = Record<ViewerHotkeyAction, string>;
+
+export function getViewerHotkey(action: ViewerHotkeyAction): string {
   try {
-    const saved = window.localStorage.getItem(VIEWER_EXIT_HOTKEY_STORAGE_KEY);
+    const saved = window.localStorage.getItem(VIEWER_HOTKEY_STORAGE_KEYS[action]);
     if (saved && saved.trim().length > 0) {
       return saved.trim();
     }
   } catch {
     // ignore storage errors
   }
-  return DEFAULT_VIEWER_EXIT_HOTKEY;
+  return DEFAULT_VIEWER_HOTKEYS[action];
 }
 
-export function setViewerExitHotkey(code: string): string {
-  const normalized = (code || DEFAULT_VIEWER_EXIT_HOTKEY).trim() || DEFAULT_VIEWER_EXIT_HOTKEY;
+export function getAllViewerHotkeys(): ViewerHotkeysMap {
+  return {
+    exitFullscreen: getViewerHotkey('exitFullscreen'),
+    gliderRedeploy: getViewerHotkey('gliderRedeploy'),
+    recordToggle: getViewerHotkey('recordToggle'),
+    replayAction: getViewerHotkey('replayAction'),
+  };
+}
+
+export function setViewerHotkey(action: ViewerHotkeyAction, code: string): string {
+  const fallback = DEFAULT_VIEWER_HOTKEYS[action];
+  const normalized = (code || fallback).trim() || fallback;
   try {
-    window.localStorage.setItem(VIEWER_EXIT_HOTKEY_STORAGE_KEY, normalized);
+    window.localStorage.setItem(VIEWER_HOTKEY_STORAGE_KEYS[action], normalized);
   } catch {
     // ignore storage errors
   }
-  window.dispatchEvent(new CustomEvent(HOTKEY_CHANGED_EVENT, { detail: normalized }));
+  window.dispatchEvent(
+    new CustomEvent(HOTKEY_CHANGED_EVENT, { detail: { action, code: normalized } })
+  );
   return normalized;
+}
+
+export function getViewerExitHotkey(): string {
+  return getViewerHotkey('exitFullscreen');
+}
+
+export function setViewerExitHotkey(code: string): string {
+  return setViewerHotkey('exitFullscreen', code);
 }
 
 export function formatViewerHotkeyLabel(code: string): string {
@@ -41,15 +83,22 @@ export function formatViewerHotkeyLabel(code: string): string {
   return code;
 }
 
-function matchesConfiguredHotkey(e: KeyboardEvent, configured: string): boolean {
+export function matchesConfiguredHotkey(e: KeyboardEvent, configured: string): boolean {
   if (!configured) return e.code === 'Escape' || e.key === 'Escape';
   if (e.code === configured) return true;
   if (configured === 'Escape' && e.key === 'Escape') return true;
   if (e.key.toLowerCase() === configured.toLowerCase()) return true;
+  if (
+    configured.startsWith('Key') &&
+    configured.length === 4 &&
+    e.key.toLowerCase() === configured.slice(3).toLowerCase()
+  ) {
+    return true;
+  }
   return false;
 }
 
-function isEditableFocus(target: EventTarget | null): boolean {
+export function isEditableFocus(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;
   return (
@@ -58,6 +107,38 @@ function isEditableFocus(target: EventTarget | null): boolean {
     tag === 'SELECT' ||
     target.isContentEditable
   );
+}
+
+/**
+ * Reactive hook returning all customizable 3D viewer hotkeys + their formatted display labels.
+ */
+export function useViewerHotkeys() {
+  const [hotkeys, setHotkeys] = useState<ViewerHotkeysMap>(() => getAllViewerHotkeys());
+
+  useEffect(() => {
+    const refresh = () => setHotkeys(getAllViewerHotkeys());
+    const onStorage = (evt: StorageEvent) => {
+      if (!evt.key || Object.values(VIEWER_HOTKEY_STORAGE_KEYS).includes(evt.key)) {
+        refresh();
+      }
+    };
+    window.addEventListener(HOTKEY_CHANGED_EVENT, refresh);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      window.removeEventListener(HOTKEY_CHANGED_EVENT, refresh);
+      window.removeEventListener('storage', onStorage);
+    };
+  }, []);
+
+  return {
+    hotkeys,
+    labels: {
+      exitFullscreen: formatViewerHotkeyLabel(hotkeys.exitFullscreen),
+      gliderRedeploy: formatViewerHotkeyLabel(hotkeys.gliderRedeploy),
+      recordToggle: formatViewerHotkeyLabel(hotkeys.recordToggle),
+      replayAction: formatViewerHotkeyLabel(hotkeys.replayAction),
+    },
+  };
 }
 
 /**
@@ -75,9 +156,8 @@ export function useViewerFullscreen(targetRef: RefObject<HTMLElement | null>) {
   const [exitHotkey, setExitHotkeyState] = useState<string>(() => getViewerExitHotkey());
 
   useEffect(() => {
-    const onHotkeyChange = (evt: Event) => {
-      const detail = (evt as CustomEvent<string>).detail;
-      setExitHotkeyState(detail || getViewerExitHotkey());
+    const onHotkeyChange = () => {
+      setExitHotkeyState(getViewerExitHotkey());
     };
     const onStorage = (evt: StorageEvent) => {
       if (evt.key === VIEWER_EXIT_HOTKEY_STORAGE_KEY) {

@@ -18,11 +18,18 @@ import {
   Volume2,
   VolumeX,
   Wind,
+  Video,
+  Square,
   Maximize2,
   Minimize2,
   Disc,
 } from 'lucide-react';
-import { useViewerFullscreen } from '../hooks/useViewerFullscreen';
+import {
+  isEditableFocus,
+  matchesConfiguredHotkey,
+  useViewerFullscreen,
+  useViewerHotkeys,
+} from '../hooks/useViewerFullscreen';
 import {
   getRarityPalette,
   type CosmeticItem,
@@ -56,7 +63,11 @@ import {
   EmoteEffectsController,
 } from '../three/emoteEffectsEngine';
 import { isTauriRuntime, tauriApi } from '../services/tauriApi';
-import { captureThreePngDataUrl, notifyForegroundAudioStart } from '../three/captureEngine';
+import {
+  captureThreePngDataUrl,
+  notifyForegroundAudioStart,
+  StudioCanvasRecorder,
+} from '../three/captureEngine';
 import { ModelOriginBadge, QualityTierBadge, SkinStatusBadge } from './ResourceStatusBadge';
 import { CosmeticAudioBar } from './CosmeticAudioBar';
 
@@ -89,6 +100,10 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     hideHud,
     togglePlatform,
   } = useViewerFullscreen(viewerRootRef);
+  const { hotkeys: viewerHotkeys, labels: viewerHotkeyLabels } = useViewerHotkeys();
+  const recorderRef = useRef<StudioCanvasRecorder | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [savingVideo, setSavingVideo] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -533,6 +548,10 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
       if (gliderLoopAudioRef.current) {
         gliderLoopAudioRef.current.pause();
         gliderLoopAudioRef.current.src = '';
+      }
+      if (recorderRef.current) {
+        recorderRef.current.stop().catch(() => {});
+        recorderRef.current = null;
       }
       renderer.domElement.removeEventListener('webglcontextlost', onContextLost);
       renderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
@@ -1168,6 +1187,135 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
     };
   }, [skin?.id]);
 
+  const handleToggleRecording = async () => {
+    const renderer = rendererRef.current;
+    if (!renderer || savingVideo) return;
+    if (!recording) {
+      try {
+        const rec = new StudioCanvasRecorder();
+        const activeAudio =
+          gliderLoopAudioRef.current && !gliderLoopAudioRef.current.paused
+            ? gliderLoopAudioRef.current
+            : sfxAudioRef.current;
+        rec.start(renderer.domElement, {
+          fps: 60,
+          audioElement: activeAudio,
+          preferMp4: true,
+        });
+        recorderRef.current = rec;
+        setRecording(true);
+        onNotify?.(
+          'Grabación 3D iniciada (60 FPS)',
+          `Grabando el visor 3D. Pulsa "${viewerHotkeyLabels.recordToggle}" o Detener para guardar el vídeo.`,
+          'info'
+        );
+      } catch (err) {
+        onNotify?.('Error iniciando grabación', String(err), 'error');
+      }
+      return;
+    }
+
+    setRecording(false);
+    setSavingVideo(true);
+    try {
+      const output = await recorderRef.current?.stop();
+      recorderRef.current = null;
+      if (!output) return;
+      const slug = (skin?.id || 'cosmetico').replace(/[^a-zA-Z0-9_-]/g, '_');
+      if (isTauriRuntime()) {
+        const dest = await tauriApi.pickExportSavePath(`${slug}_3d.mp4`, 'video');
+        if (!dest) return;
+        const wantMp4 = dest.toLowerCase().endsWith('.mp4') && output.nativeFormat !== 'mp4';
+        const saved = await tauriApi.saveBinaryExportFile(dest, output.base64, wantMp4);
+        onNotify?.(
+          `Vídeo ${saved.convertedFormat.toUpperCase()} guardado`,
+          `${output.durationSec.toFixed(1)}s${output.hasAudio ? ' con audio' : ''} → ${saved.savedPath}${saved.note ? ` (${saved.note})` : ''}`,
+          'success'
+        );
+      } else {
+        const a = document.createElement('a');
+        a.href = `data:${output.mimeType};base64,${output.base64}`;
+        a.download = `${slug}_3d.${output.nativeFormat}`;
+        a.click();
+      }
+    } catch (err) {
+      onNotify?.('Error guardando vídeo', String(err), 'error');
+    } finally {
+      setSavingVideo(false);
+    }
+  };
+
+  const handleReplayActiveAnimation = () => {
+    const isCompanionType =
+      skin?.typeValue === 'sidekick' ||
+      skin?.typeValue === 'pet' ||
+      skin?.typeValue === 'petcarrier';
+    if (isCompanionType) {
+      const targetClip = hasCompanionEmote
+        ? 'CompanionEmote'
+        : activeCompanionClipRef.current || 'LobbyIdle';
+      handlePlayCompanionClip(targetClip);
+      return;
+    }
+    if (actionRef.current && mixerRef.current) {
+      if (!idleBreathing) setIdleBreathing(true);
+      actionRef.current.enabled = true;
+      actionRef.current.paused = false;
+      actionRef.current.reset().play();
+      mixerRef.current.update(0);
+      effectsCtrlRef.current?.update(0);
+      if (sfxAudioRef.current && sfxAudioRef.current.src) {
+        sfxAudioRef.current.currentTime = 0;
+        sfxAudioRef.current.play().catch(() => {});
+      }
+    }
+  };
+
+  const skinHotkeysHandlersRef = useRef({
+    deployGlider: () => {},
+    toggleRecording: () => {},
+    replayAction: () => {},
+    canDeployGlider: false,
+    hasLoadedAsset: false,
+  });
+  skinHotkeysHandlersRef.current = {
+    deployGlider: () => {
+      void handleDeployGlider();
+    },
+    toggleRecording: () => {
+      void handleToggleRecording();
+    },
+    replayAction: handleReplayActiveAnimation,
+    canDeployGlider: skin?.typeValue === 'glider' && Boolean(loadedAsset),
+    hasLoadedAsset: Boolean(loadedAsset),
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (isEditableFocus(e.target)) return;
+      const h = skinHotkeysHandlersRef.current;
+      if (!h.hasLoadedAsset) return;
+
+      if (h.canDeployGlider && matchesConfiguredHotkey(e, viewerHotkeys.gliderRedeploy)) {
+        e.preventDefault();
+        h.deployGlider();
+        return;
+      }
+      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
+        e.preventDefault();
+        h.toggleRecording();
+        return;
+      }
+      if (matchesConfiguredHotkey(e, viewerHotkeys.replayAction)) {
+        e.preventDefault();
+        h.replayAction();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewerHotkeys]);
+
   const handleResetCamera = () => {
     if (cameraRef.current && controlsRef.current) {
       cameraRef.current.position.set(0, 1.38, 3.25);
@@ -1758,10 +1906,13 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
                   className={`px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/35 to-sky-500/35 hover:from-cyan-500/55 hover:to-sky-500/55 border border-cyan-300/60 text-cyan-50 text-xs font-extrabold flex items-center gap-1.5 shadow-lg shadow-cyan-500/20 cursor-pointer transition-all ${
                     gliderDeploying ? 'ring-2 ring-cyan-300/80 scale-[1.02]' : ''
                   }`}
-                  title="Reproducir animación de despliegue, efectos VFX y sonido original del ala delta"
+                  title={`Reproducir animación de despliegue, efectos VFX y sonido original del ala delta (Atajo: ${viewerHotkeyLabels.gliderRedeploy})`}
                 >
                   <Wind className={`w-3.5 h-3.5 text-cyan-200 ${gliderDeploying ? 'animate-spin' : ''}`} />
                   <span>{gliderDeploying ? 'Desplegando…' : 'Desplegar ala delta'}</span>
+                  <span className="px-1 py-0.5 rounded bg-slate-950/60 text-[10px] font-mono text-cyan-200 border border-cyan-400/30">
+                    {viewerHotkeyLabels.gliderRedeploy}
+                  </span>
                 </button>
                 {(gliderDeployed || hasGliderClose) && (
                   <button
@@ -1792,6 +1943,27 @@ export const SkinViewer3D: React.FC<SkinViewer3DProps> = ({
               </div>
             )}
             {!hideAudioBar && <CosmeticAudioBar cosmetic={skin} compact />}
+            <button
+              onClick={() => void handleToggleRecording()}
+              disabled={savingVideo}
+              className={`px-2.5 py-1.5 rounded-xl border text-xs font-semibold flex items-center gap-1.5 cursor-pointer transition-colors disabled:opacity-60 ${
+                recording
+                  ? 'bg-rose-500/25 hover:bg-rose-500/35 border-rose-400/70 text-rose-100 animate-pulse'
+                  : 'bg-slate-900/90 hover:bg-slate-800 border-slate-700 text-slate-200'
+              }`}
+              title={
+                recording
+                  ? `Detener grabación y guardar vídeo (Atajo: ${viewerHotkeyLabels.recordToggle})`
+                  : `Grabar visor 3D en vídeo MP4/WebM (Atajo: ${viewerHotkeyLabels.recordToggle})`
+              }
+            >
+              {recording ? (
+                <Square className="w-3.5 h-3.5 text-rose-400 fill-rose-400" />
+              ) : (
+                <Video className="w-3.5 h-3.5 text-rose-400" />
+              )}
+              <span>{savingVideo ? 'Guardando…' : recording ? 'Detener' : 'Grabar'}</span>
+            </button>
             <button
               onClick={() => handleCapturePng(false)}
               className="px-2.5 py-1.5 rounded-xl bg-slate-900/90 hover:bg-slate-800 border border-slate-700 text-slate-200 text-xs font-semibold flex items-center gap-1 cursor-pointer"

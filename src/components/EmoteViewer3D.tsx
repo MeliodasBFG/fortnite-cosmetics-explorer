@@ -24,7 +24,12 @@ import {
   EyeOff,
   Disc,
 } from 'lucide-react';
-import { useViewerFullscreen } from '../hooks/useViewerFullscreen';
+import {
+  isEditableFocus,
+  matchesConfiguredHotkey,
+  useViewerFullscreen,
+  useViewerHotkeys,
+} from '../hooks/useViewerFullscreen';
 import type {
   CosmeticItem,
   EmoteResourceState,
@@ -78,6 +83,7 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
     hideHud,
     togglePlatform,
   } = useViewerFullscreen(viewerRootRef);
+  const { hotkeys: viewerHotkeys, labels: viewerHotkeyLabels } = useViewerHotkeys();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -763,7 +769,7 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
         setRecording(true);
         onNotify?.(
           'Grabación iniciada (60 FPS)',
-          'Grabando baile 3D con audio original. Pulsa Detener para guardar en WebM o MP4.',
+          `Grabando baile 3D con audio original. Pulsa "${viewerHotkeyLabels.recordToggle}" o Detener para guardar en WebM o MP4.`,
           'info'
         );
       } catch (err) {
@@ -809,6 +815,35 @@ export const EmoteViewer3D: React.FC<EmoteViewer3DProps> = ({
       setIsPlaying(true);
     }
   };
+
+  const emoteHotkeysRef = useRef({
+    toggleRecording: () => {},
+    restart: () => {},
+  });
+  emoteHotkeysRef.current = {
+    toggleRecording: () => {
+      void handleToggleRecording();
+    },
+    restart: handleRestart,
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.ctrlKey || e.altKey || e.metaKey) return;
+      if (isEditableFocus(e.target)) return;
+      if (matchesConfiguredHotkey(e, viewerHotkeys.recordToggle)) {
+        e.preventDefault();
+        emoteHotkeysRef.current.toggleRecording();
+        return;
+      }
+      if (matchesConfiguredHotkey(e, viewerHotkeys.replayAction)) {
+        e.preventDefault();
+        emoteHotkeysRef.current.restart();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [viewerHotkeys]);
 
   const handleScrub = (newTime: number) => {
     if (actionRef.current && mixerRef.current) {
