@@ -295,6 +295,77 @@ impl<T: HttpTransport> MappingsResolver<T> {
     /// Resolves `.usmap` for `detected_build`, validates its binary header UE version against
     /// `detected_build.expected_ue_version`, and binds it to `validated_keys`.
     /// If incoherent, invalidates the entire pair and removes any invalid cached `.usmap`.
+    pub async fn resolve_and_pair_with_same_major_fallback(
+        &self,
+        detected_build: &DetectedBuild,
+        validated_keys: ValidatedKeyBundle,
+    ) -> Result<ValidatedKeyMappingsPair, MappingsError> {
+        match self
+            .resolve_and_pair(detected_build, validated_keys.clone())
+            .await
+        {
+            Ok(pair) => Ok(pair),
+            Err(MappingsError::ProviderUnavailable(orig_err)) => {
+                let target_major = detected_build.build.split('.').next().unwrap_or("");
+                if target_major.is_empty() || !self.config.cache_dir.is_dir() {
+                    return Err(MappingsError::ProviderUnavailable(orig_err));
+                }
+                let mut candidates: Vec<PathBuf> = fs::read_dir(&self.config.cache_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.eq_ignore_ascii_case("usmap"))
+                                .unwrap_or(false)
+                            && p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.starts_with(&format!("{}.", target_major)))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                candidates.sort();
+                candidates.reverse();
+
+                for cand in candidates {
+                    if let Ok(bytes) = fs::read(&cand) {
+                        if let Ok(header) = parse_usmap_header(&bytes) {
+                            let ue_ok = header
+                                .declared_ue_version
+                                .map(|v| v == detected_build.expected_ue_version)
+                                .unwrap_or(true);
+                            if ue_ok {
+                                self.logger.warn(
+                                    "mappings_same_major_fallback",
+                                    Some(&detected_build.build),
+                                    Some(PROVIDER_MAPPINGS_LOCAL_DISCOVERY),
+                                    Some(&cand.to_string_lossy()),
+                                    Some("Remote mappings providers returned 404/unavailable; using coherent same-season cached .usmap"),
+                                );
+                                let mappings = ValidatedMappings {
+                                    build: detected_build.build.clone(),
+                                    usmap_path: cand,
+                                    provider: PROVIDER_MAPPINGS_LOCAL_DISCOVERY.to_string(),
+                                    header,
+                                };
+                                return Ok(ValidatedKeyMappingsPair {
+                                    key_bundle: validated_keys,
+                                    mappings,
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(MappingsError::ProviderUnavailable(orig_err))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
     pub async fn resolve_and_pair(
         &self,
         detected_build: &DetectedBuild,

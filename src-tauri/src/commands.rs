@@ -979,7 +979,7 @@ pub async fn apply_manual_aes_key(
         state.logger.clone(),
     );
     let validated_pair = mappings_resolver
-        .resolve_and_pair(&detected, validated_key)
+        .resolve_and_pair_with_same_major_fallback(&detected, validated_key)
         .await
         .map_err(|e| {
             format!(
