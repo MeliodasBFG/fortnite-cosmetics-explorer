@@ -11,11 +11,13 @@ use std::sync::Arc;
 pub const PROVIDER_LOCAL_CACHE: &str = "local_cache";
 pub const PROVIDER_FORTNITE_API: &str = "fortnite_api";
 pub const PROVIDER_DILLY_APIS: &str = "dilly_apis";
+pub const PROVIDER_UEDB_DEV: &str = "uedb_dev";
 pub const PROVIDER_DIPPYSHERE_ARCHIVE: &str = "dippyshere_archive";
 pub const PROVIDER_FNLOOKUP_HTML: &str = "fnlookup_html";
 
 pub const DEFAULT_FORTNITE_API_AES_URL: &str = "https://fortnite-api.com/v2/aes?keyFormat=hex";
 pub const DEFAULT_DILLY_APIS_AES_URL: &str = "https://export-service.dillyapis.com/v1/aes";
+pub const DEFAULT_UEDB_DEV_AES_URL: &str = "https://uedb.dev/svc/api/v1/fortnite/aes";
 pub const DEFAULT_DIPPYSHERE_ARCHIVE_URL: &str =
     "https://raw.githubusercontent.com/dippyshere/fortnite-aes-archive/master/api/archive/{build}.json";
 pub const DEFAULT_FNLOOKUP_HTML_URL: &str = "https://fnlookup.github.io/aes/";
@@ -85,6 +87,7 @@ pub trait LocalKeyCache: Send + Sync {
 pub struct KeyProviderEndpoints {
     pub fortnite_api_url: String,
     pub dilly_apis_url: String,
+    pub uedb_dev_url: String,
     pub dippyshere_url: String,
     pub fnlookup_url: String,
     pub api_key: Option<String>,
@@ -95,6 +98,7 @@ impl Default for KeyProviderEndpoints {
         Self {
             fortnite_api_url: DEFAULT_FORTNITE_API_AES_URL.to_string(),
             dilly_apis_url: DEFAULT_DILLY_APIS_AES_URL.to_string(),
+            uedb_dev_url: DEFAULT_UEDB_DEV_AES_URL.to_string(),
             dippyshere_url: DEFAULT_DIPPYSHERE_ARCHIVE_URL.to_string(),
             fnlookup_url: DEFAULT_FNLOOKUP_HTML_URL.to_string(),
             api_key: None,
@@ -274,6 +278,7 @@ impl<T: HttpTransport> KeyResolver<T> {
         let remote_providers = [
             PROVIDER_FORTNITE_API,
             PROVIDER_DILLY_APIS,
+            PROVIDER_UEDB_DEV,
             PROVIDER_DIPPYSHERE_ARCHIVE,
             PROVIDER_FNLOOKUP_HTML,
         ];
@@ -300,6 +305,7 @@ impl<T: HttpTransport> KeyResolver<T> {
             let fetched = match provider {
                 PROVIDER_FORTNITE_API => self.fetch_fortnite_api(target_build).await,
                 PROVIDER_DILLY_APIS => self.fetch_dilly_apis(target_build).await,
+                PROVIDER_UEDB_DEV => self.fetch_uedb_dev(target_build).await,
                 PROVIDER_DIPPYSHERE_ARCHIVE => self.fetch_dippyshere(target_build).await,
                 PROVIDER_FNLOOKUP_HTML => self.fetch_fnlookup_html(target_build).await,
                 _ => unreachable!(),
@@ -447,33 +453,54 @@ impl<T: HttpTransport> KeyResolver<T> {
         &self,
         target_build: &str,
     ) -> Result<AesKeyBundle, ProviderFetchFailure> {
-        if self.endpoints.dilly_apis_url.trim().is_empty() {
-            return Err(ProviderFetchFailure::ParseOrUnavailable(
-                "dilly_apis endpoint disabled".to_string(),
-            ));
+        self.fetch_simple_aes_json(PROVIDER_DILLY_APIS, &self.endpoints.dilly_apis_url, target_build)
+            .await
+    }
+
+    async fn fetch_uedb_dev(
+        &self,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        self.fetch_simple_aes_json(PROVIDER_UEDB_DEV, &self.endpoints.uedb_dev_url, target_build)
+            .await
+    }
+
+    async fn fetch_simple_aes_json(
+        &self,
+        provider_name: &str,
+        url: &str,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        if url.trim().is_empty() {
+            return Err(ProviderFetchFailure::ParseOrUnavailable(format!(
+                "{} endpoint disabled",
+                provider_name
+            )));
         }
 
         let body = self
             .http
-            .get_text(
-                PROVIDER_DILLY_APIS,
-                Some(target_build),
-                &self.endpoints.dilly_apis_url,
-                &[],
-            )
+            .get_text(provider_name, Some(target_build), url, &[])
             .await
             .map_err(ProviderFetchFailure::from_fetch_error)?;
 
         let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
-            ProviderFetchFailure::ParseOrUnavailable(format!("malformed dilly_apis JSON: {}", e))
+            ProviderFetchFailure::ParseOrUnavailable(format!(
+                "malformed {} JSON: {}",
+                provider_name, e
+            ))
         })?;
 
-        if let Some(ver_raw) = json.get("version").and_then(|v| v.as_str()) {
+        if let Some(ver_raw) = json
+            .get("version")
+            .or_else(|| json.get("build"))
+            .and_then(|v| v.as_str())
+        {
             if let Some(parsed_build) = extract_build_version(ver_raw) {
                 if parsed_build != target_build {
                     return Err(ProviderFetchFailure::ParseOrUnavailable(format!(
-                        "dilly_apis reports build {} instead of requested {}",
-                        parsed_build, target_build
+                        "{} reports build {} instead of requested {}",
+                        provider_name, parsed_build, target_build
                     )));
                 }
             }
@@ -483,14 +510,16 @@ impl<T: HttpTransport> KeyResolver<T> {
             .get("mainKey")
             .and_then(|v| v.as_str())
             .ok_or_else(|| {
-                ProviderFetchFailure::ParseOrUnavailable(
-                    "dilly_apis response missing mainKey".to_string(),
-                )
+                ProviderFetchFailure::ParseOrUnavailable(format!(
+                    "{} response missing mainKey",
+                    provider_name
+                ))
             })?;
         let main_key = normalize_aes_key(main_key_raw).ok_or_else(|| {
-            ProviderFetchFailure::ParseOrUnavailable(
-                "dilly_apis mainKey is not valid 64-hex".to_string(),
-            )
+            ProviderFetchFailure::ParseOrUnavailable(format!(
+                "{} mainKey is not valid 64-hex",
+                provider_name
+            ))
         })?;
 
         let mut dynamic_keys = Vec::new();
@@ -523,7 +552,7 @@ impl<T: HttpTransport> KeyResolver<T> {
             build: target_build.to_string(),
             main_key,
             dynamic_keys,
-            provider: PROVIDER_DILLY_APIS.to_string(),
+            provider: provider_name.to_string(),
             fetched_at: Utc::now().to_rfc3339(),
         })
     }
