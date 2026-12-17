@@ -2199,7 +2199,9 @@ impl Database {
                  WHERE (icon_url IS NULL OR trim(icon_url) = '')
                    AND game_asset_path IS NOT NULL
                    AND trim(game_asset_path) != ''
-                 ORDER BY is_new DESC, rowid DESC
+                 ORDER BY is_new DESC,
+                          CASE WHEN lower(COALESCE(type_value, '')) = 'emoji' THEN 1 ELSE 0 END ASC,
+                          rowid DESC
                  LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;

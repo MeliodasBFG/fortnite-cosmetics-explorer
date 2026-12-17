@@ -271,7 +271,7 @@ impl GameInventoryService {
         // Automatically extract real official 2D preview icons from local `.pak` files for any
         // newly discovered cosmetics that do not yet have an `icon_url` (e.g. day-0 patch items
         // before fortnite-api.com publishes them).
-        if let Ok(missing_icons) = self.db.list_cosmetics_missing_icons(180) {
+        if let Ok(missing_icons) = self.db.list_cosmetics_missing_icons(400) {
             if !missing_icons.is_empty() {
                 let icons_dir = PathBuf::from(&config.usmap_path)
                     .parent()

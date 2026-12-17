@@ -569,7 +569,7 @@ public static class Program
                             displayName = ReadTextProperty(compObj, "ItemName");
                             description = ReadTextProperty(compObj, "ItemDescription");
                             rarityValue = ReadCosmeticRarity(compObj) ?? "epic";
-                            iconPath = TryExtractCosmeticIconPng(compObj, id, iconsCacheDir, iconExportOpts);
+                            iconPath = TryExtractCosmeticIconPng(provider, compObj, id, iconsCacheDir, iconExportOpts, iconVfsIndex: null);
                         }
                     }
                 }
@@ -618,11 +618,297 @@ public static class Program
         return null;
     }
 
+    private static List<string> BuildUiIconVfsIndex(DefaultFileProvider provider)
+    {
+        var list = new List<string>(8192);
+        foreach (var key in provider.Files.Keys)
+        {
+            if (!key.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+            var norm = key.Replace('\\', '/');
+            if (norm.Contains("/UI/Foundation/Textures/Icons/", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("/2dAssets/Loadingscreens/", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("/Textures/BattleRoyale/FeaturedItems/", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("/Cosmetics/Icons/", StringComparison.OrdinalIgnoreCase)
+                || norm.Contains("/UI/Icons/", StringComparison.OrdinalIgnoreCase))
+            {
+                list.Add(norm);
+            }
+        }
+        return list;
+    }
+
+    private static UTexture? TryLoadTextureFromAny(DefaultFileProvider provider, object? val)
+    {
+        if (val is null) return null;
+        if (val is UTexture directTex) return directTex;
+        if (val is FSoftObjectPath sp && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
+        {
+            try
+            {
+                if (sp.TryLoad<UTexture>(out var t1) && t1 is not null) return t1;
+            }
+            catch { }
+            try
+            {
+                var path = sp.AssetPathName.Text;
+                if (provider.TryLoadPackageObject<UTexture>(path, out var t2) && t2 is not null) return t2;
+                var dotIdx = path.LastIndexOf('.');
+                if (dotIdx > 0)
+                {
+                    var pkgPath = path[..dotIdx];
+                    if (provider.TryLoadPackage(pkgPath, out var pkg))
+                    {
+                        var found = pkg.GetExports().OfType<UTexture>().FirstOrDefault();
+                        if (found is not null) return found;
+                    }
+                }
+            }
+            catch { }
+            try
+            {
+                if (sp.TryLoad<UMaterialInstanceConstant>(out var mic) && mic is not null)
+                {
+                    return ExtractIconTextureFromMaterial(mic);
+                }
+            }
+            catch { }
+        }
+        if (val is FPackageIndex pi && !pi.IsNull)
+        {
+            try
+            {
+                if (pi.TryLoad<UTexture>(out var t1) && t1 is not null) return t1;
+                if (pi.TryLoad<UMaterialInstanceConstant>(out var mic) && mic is not null)
+                {
+                    return ExtractIconTextureFromMaterial(mic);
+                }
+            }
+            catch { }
+        }
+        return null;
+    }
+
+    private static UTexture? ExtractIconTextureFromMaterial(UMaterialInstanceConstant mic)
+    {
+        try
+        {
+            foreach (var tp in mic.TextureParameterValues)
+            {
+                if (tp.ParameterValue is not null && tp.ParameterValue.TryLoad<UTexture>(out var tex) && tex is not null)
+                {
+                    return tex;
+                }
+            }
+        }
+        catch { }
+        return null;
+    }
+
+    private static UTexture? TryFindIconTextureInStruct(DefaultFileProvider provider, FStructFallback fb, int depth = 0)
+    {
+        if (depth > 2) return null;
+        string[] iconPropNames =
+        {
+            "LargeIcon", "Icon", "SmallIcon", "BackgroundImage", "SpriteSheet",
+            "LargePreviewImage", "SmallPreviewImage", "FeaturedImage", "PreviewImage",
+            "ResourceObject", "Texture"
+        };
+        foreach (var prop in iconPropNames)
+        {
+            if (fb.TryGetValue(out FSoftObjectPath sp, prop))
+            {
+                var t = TryLoadTextureFromAny(provider, sp);
+                if (t is not null) return t;
+            }
+            if (fb.TryGetValue(out FPackageIndex pi, prop))
+            {
+                var t = TryLoadTextureFromAny(provider, pi);
+                if (t is not null) return t;
+            }
+        }
+        foreach (var p in fb.Properties)
+        {
+            var raw = p.Tag?.GenericValue;
+            if (raw is FStructFallback nested)
+            {
+                var t = TryFindIconTextureInStruct(provider, nested, depth + 1);
+                if (t is not null) return t;
+            }
+            else if (raw is FInstancedStruct inst && inst.NonConstStruct is FStructFallback instFb)
+            {
+                var t = TryFindIconTextureInStruct(provider, instFb, depth + 1);
+                if (t is not null) return t;
+            }
+        }
+        return null;
+    }
+
+    private static UTexture? TryFindIconTextureOnObject(DefaultFileProvider provider, UObject obj)
+    {
+        string[] directProps =
+        {
+            "LargePreviewImage", "SmallPreviewImage", "BackgroundImage", "SpriteSheet",
+            "LargeIcon", "Icon", "SmallIcon", "FeaturedImage", "PreviewImage"
+        };
+        foreach (var prop in directProps)
+        {
+            if (TryLoadReferencedObject<UTexture>(obj, prop, out var t) && t is not null)
+                return t;
+            if (obj.TryGetValue(out FSoftObjectPath sp, prop))
+            {
+                var loaded = TryLoadTextureFromAny(provider, sp);
+                if (loaded is not null) return loaded;
+            }
+        }
+
+        // DataList can be FInstancedStruct[] or FStructFallback[] depending on UE version/usmap
+        if (obj.TryGetValue(out FInstancedStruct[] dataListInst, "DataList") && dataListInst is not null)
+        {
+            foreach (var inst in dataListInst)
+            {
+                if (inst.NonConstStruct is FStructFallback fb)
+                {
+                    var t = TryFindIconTextureInStruct(provider, fb);
+                    if (t is not null) return t;
+                }
+            }
+        }
+        if (obj.TryGetValue(out FStructFallback[] dataListFb, "DataList") && dataListFb is not null)
+        {
+            foreach (var fb in dataListFb)
+            {
+                var t = TryFindIconTextureInStruct(provider, fb);
+                if (t is not null) return t;
+            }
+        }
+        // Fallback: inspect raw DataList property array elements
+        foreach (var p in obj.Properties)
+        {
+            if (!p.Name.Text.Equals("DataList", StringComparison.OrdinalIgnoreCase)) continue;
+            if (p.Tag?.GenericValue is UScriptArray arr)
+            {
+                foreach (var elem in arr.Properties)
+                {
+                    var gv = elem.GenericValue;
+                    if (gv is FInstancedStruct inst && inst.NonConstStruct is FStructFallback fb1)
+                    {
+                        var t = TryFindIconTextureInStruct(provider, fb1);
+                        if (t is not null) return t;
+                    }
+                    else if (gv is FStructFallback fb2)
+                    {
+                        var t = TryFindIconTextureInStruct(provider, fb2);
+                        if (t is not null) return t;
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    private static UTexture? TryFindIconTextureByVfsFallback(
+        DefaultFileProvider provider,
+        string id,
+        string? exportType,
+        List<string>? iconVfsIndex)
+    {
+        if (iconVfsIndex is null || iconVfsIndex.Count == 0 || string.IsNullOrWhiteSpace(id))
+            return null;
+
+        // Strip common cosmetic ID prefixes to obtain the core stem (e.g. Character_FawnBell -> FawnBell)
+        var stem = id;
+        foreach (var prefix in new[]
+        {
+            "Character_", "Pickaxe_", "Glider_", "Contrail_", "LoadingScreen_",
+            "Shoes_", "Backpack_", "Emoji_", "Spray_", "EID_", "BID_", "CID_", "LSID_", "Wrap_"
+        })
+        {
+            if (stem.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && stem.Length > prefix.Length + 2)
+            {
+                stem = stem[prefix.Length..];
+                break;
+            }
+        }
+
+        // Determine preferred folder/filename hints by cosmetic type
+        var et = exportType ?? "";
+        string[] preferredHints = et switch
+        {
+            var s when s.Contains("Character", StringComparison.OrdinalIgnoreCase) => new[] { "/Soldier/", "T_Soldier_", "T_AthenaSoldiers_" },
+            var s when s.Contains("Pickaxe", StringComparison.OrdinalIgnoreCase) => new[] { "/Weapons/", "T_Icon_Pickaxes_", "T-Icon-Pickaxes-" },
+            var s when s.Contains("Glider", StringComparison.OrdinalIgnoreCase) => new[] { "/Skydiving/", "T_Icon_Glider_", "T-Icon-Glider-" },
+            var s when s.Contains("Contrail", StringComparison.OrdinalIgnoreCase) => new[] { "/FX-Trails/", "T_IconTrails_", "Contrail_" },
+            var s when s.Contains("LoadingScreen", StringComparison.OrdinalIgnoreCase) => new[] { "/Loadingscreens/", "T_LS_", "LoadingScreen_" },
+            var s when s.Contains("Shoes", StringComparison.OrdinalIgnoreCase) => new[] { "/Shoes/", "T_UI_Icon_Shoes_" },
+            var s when s.Contains("Backpack", StringComparison.OrdinalIgnoreCase) => new[] { "/Backpacks/", "T_Icon_Backpacks_", "T-Icon-Backpacks-" },
+            var s when s.Contains("Emoji", StringComparison.OrdinalIgnoreCase) => new[] { "/Emoji/", "T-Item-Emoji-", "T_UI_Emoji_" },
+            var s when s.Contains("Dance", StringComparison.OrdinalIgnoreCase) => new[] { "/Emotes/", "T_UI_Icon_Emote_", "T-Icon-Emotes-" },
+            _ => Array.Empty<string>()
+        };
+
+        string? bestPath = null;
+        int bestScore = int.MinValue;
+        var idLower = id.ToLowerInvariant();
+        var stemLower = stem.ToLowerInvariant();
+
+        foreach (var path in iconVfsIndex)
+        {
+            var fn = Path.GetFileNameWithoutExtension(path);
+            var fnLower = fn.ToLowerInvariant();
+            bool matchesId = fnLower.Contains(idLower, StringComparison.Ordinal);
+            bool matchesStem = stemLower.Length >= 4 && fnLower.Contains(stemLower, StringComparison.Ordinal);
+            if (!matchesId && !matchesStem) continue;
+
+            // Avoid matching beanstalk/lego/maskoff/alt variants when standard exists
+            int score = matchesId ? 100 : 50;
+            if (preferredHints.Length > 0)
+            {
+                bool hintHit = false;
+                foreach (var h in preferredHints)
+                {
+                    if (path.Contains(h, StringComparison.OrdinalIgnoreCase))
+                    {
+                        score += 80;
+                        hintHit = true;
+                        break;
+                    }
+                }
+                if (!hintHit) score -= 40;
+            }
+            if (fnLower.EndsWith("_l", StringComparison.Ordinal)) score += 25;
+            if (fnLower.Contains("pbr", StringComparison.Ordinal)) score -= 5;
+            if (path.Contains("/Beanstalk", StringComparison.OrdinalIgnoreCase)) score -= 120;
+            if (fnLower.Contains("_maskoff", StringComparison.Ordinal) || fnLower.Contains("_alt", StringComparison.Ordinal)) score -= 15;
+
+            if (score > bestScore)
+            {
+                bestScore = score;
+                bestPath = path;
+            }
+        }
+
+        if (bestPath is null || bestScore < 40) return null;
+        try
+        {
+            var pkgPath = bestPath.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)
+                ? bestPath[..^7]
+                : bestPath;
+            if (provider.TryLoadPackage(pkgPath, out var pkg))
+            {
+                return pkg.GetExports().OfType<UTexture>().FirstOrDefault();
+            }
+        }
+        catch { }
+        return null;
+    }
+
     private static string? TryExtractCosmeticIconPng(
+        DefaultFileProvider provider,
         UObject obj,
         string id,
         string iconsCacheDir,
-        ExportOptions opts)
+        ExportOptions opts,
+        List<string>? iconVfsIndex)
     {
         try
         {
@@ -632,38 +918,20 @@ public static class Program
                 return "data:image/png;base64," + Convert.ToBase64String(File.ReadAllBytes(outPng));
             }
 
-            UTexture? iconTex = null;
-            foreach (var prop in new[] { "LargePreviewImage", "SmallPreviewImage", "Icon", "LargeIcon" })
+            UTexture? iconTex = TryFindIconTextureOnObject(provider, obj);
+
+            // Pickaxes frequently store their icon/DataList on their referenced WeaponDefinition
+            if (iconTex is null && TryLoadReferencedObject<UObject>(obj, "WeaponDefinition", out var wepDef) && wepDef is not null)
             {
-                if (TryLoadReferencedObject<UTexture>(obj, prop, out var t) && t is not null)
-                {
-                    iconTex = t;
-                    break;
-                }
+                iconTex = TryFindIconTextureOnObject(provider, wepDef);
             }
-            if (iconTex is null && obj.TryGetValue(out FInstancedStruct[] dataList, "DataList") && dataList is not null)
+
+            // VFS icon index fallback for UE5.5+ cosmetics whose icon texture lives under /UI/Foundation/Textures/Icons/
+            if (iconTex is null)
             {
-                foreach (var inst in dataList)
-                {
-                    if (inst.NonConstStruct is not FStructFallback fb) continue;
-                    foreach (var prop in new[] { "LargeIcon", "Icon", "FeaturedImage", "PreviewImage" })
-                    {
-                        if (fb.TryGetValue(out FSoftObjectPath sp, prop) && !string.IsNullOrWhiteSpace(sp.AssetPathName.Text))
-                        {
-                            try
-                            {
-                                if (sp.TryLoad<UTexture>(out var loaded) && loaded is not null)
-                                {
-                                    iconTex = loaded;
-                                    break;
-                                }
-                            }
-                            catch { }
-                        }
-                    }
-                    if (iconTex is not null) break;
-                }
+                iconTex = TryFindIconTextureByVfsFallback(provider, id, obj.ExportType, iconVfsIndex);
             }
+
             if (iconTex is null) return null;
 
             var png = MaterialTextureConverter.Encode(new FMaterialTexture(iconTex), opts);
@@ -700,8 +968,9 @@ public static class Program
             return 0;
         }
 
-        using var provider = OpenProvider(req, loadMappings: true, enableOnDemand: false);
+        using var provider = OpenProvider(req, loadMappings: true, enableOnDemand: true);
         provider.LoadVirtualPaths();
+        var iconVfsIndex = BuildUiIconVfsIndex(provider);
 
         var iconsDir = !string.IsNullOrWhiteSpace(req.OutputDir)
             ? req.OutputDir
@@ -718,7 +987,7 @@ public static class Program
             {
                 var rootObj = LoadRequestedObject(provider, item.AssetPath);
                 if (rootObj is null) continue;
-                var dataUrl = TryExtractCosmeticIconPng(rootObj, item.Id, iconsDir, texOpts);
+                var dataUrl = TryExtractCosmeticIconPng(provider, rootObj, item.Id, iconsDir, texOpts, iconVfsIndex);
                 if (!string.IsNullOrWhiteSpace(dataUrl))
                 {
                     icons[item.Id] = dataUrl;
