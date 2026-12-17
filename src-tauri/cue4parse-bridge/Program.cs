@@ -745,6 +745,7 @@ public static class Program
 
     private static UTexture? TryFindIconTextureOnObject(DefaultFileProvider provider, UObject obj)
     {
+        if (obj is UTexture selfTex) return selfTex;
         string[] directProps =
         {
             "LargePreviewImage", "SmallPreviewImage", "BackgroundImage", "SpriteSheet",
@@ -8363,6 +8364,147 @@ public static class Program
         }
         catch { }
     }
+
+    /// <summary>
+    /// Bakes localized holographic ThinFilm foil prints (TechArtMask * ThinFilmMaskChannel) onto dark BaseColor fabrics
+    /// (e.g. Park Day Peely / Character_SkipAbate chest emblem) so decals rendered solely via UE5 ThinFilm shading
+    /// appear crisply in standard glTF 2.0 PBR.
+    /// </summary>
+    private static void TryBakeThinFilmFoilOntoMaterial(
+        UMaterialInterface? rawMat,
+        MaterialBuilder matBuilder,
+        ExportOptions options)
+    {
+        if (rawMat is not UMaterialInstanceConstant) return;
+        var existingImg = matBuilder.GetChannel(KnownChannel.BaseColor)?.Texture?.PrimaryImage;
+        if (existingImg is null || existingImg.Content.IsEmpty) return;
+        if (existingImg.Name is { } en && en.Contains("_ThinFilm", StringComparison.Ordinal))
+            return;
+
+        try
+        {
+            var texParams = new Dictionary<string, UTexture>(StringComparer.OrdinalIgnoreCase);
+            var vecParams = new Dictionary<string, FLinearColor>(StringComparer.OrdinalIgnoreCase);
+            var scalarParams = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+            CollectMaterialInstanceChainParams(rawMat, texParams, vecParams, scalarParams);
+
+            if (!texParams.TryGetValue("TechArtMask", out var tamTex) || tamTex is null) return;
+            if (!vecParams.TryGetValue("ThinFilmMaskChannel", out var tfCh)) return;
+            float chR = Math.Clamp(tfCh.R, 0f, 1f);
+            float chG = Math.Clamp(tfCh.G, 0f, 1f);
+            float chB = Math.Clamp(tfCh.B, 0f, 1f);
+            if (chR + chG + chB < 0.1f) return;
+
+            var tamPng = MaterialTextureConverter.Encode(new FMaterialTexture(tamTex), options);
+            if (tamPng is null || tamPng.Length == 0) return;
+
+            using var baseImg = SixLabors.ImageSharp.Image.Load<Rgba32>(existingImg.Content.Content.Span);
+            using var tamImg = SixLabors.ImageSharp.Image.Load<Rgba32>(tamPng);
+
+            int bw = baseImg.Width, bh = baseImg.Height;
+            int tw = tamImg.Width, th = tamImg.Height;
+            if (bw < 64 || bh < 64 || tw < 32 || th < 32) return;
+
+            // Sample mask coverage & underlying base luminance to ensure this is a dark-fabric foil decal (not full armor)
+            long maskedCount = 0;
+            double lumSum = 0;
+            int minX = bw, maxX = 0, minY = bh, maxY = 0;
+            int step = Math.Max(1, bw / 512);
+            long sampledTotal = 0;
+
+            for (int py = 0; py < bh; py += step)
+            {
+                int ty = Math.Clamp((int)((py + 0.5f) / bh * th), 0, th - 1);
+                for (int px = 0; px < bw; px += step)
+                {
+                    sampledTotal++;
+                    int tx = Math.Clamp((int)((px + 0.5f) / bw * tw), 0, tw - 1);
+                    var tp = tamImg[tx, ty];
+                    float m = Math.Clamp((tp.R * chR + tp.G * chG + tp.B * chB) / 255f, 0f, 1f);
+                    if (m > 0.15f)
+                    {
+                        maskedCount++;
+                        var bp = baseImg[px, py];
+                        lumSum += (0.299 * bp.R + 0.587 * bp.G + 0.114 * bp.B) / 255.0;
+                        if (px < minX) minX = px;
+                        if (px > maxX) maxX = px;
+                        if (py < minY) minY = py;
+                        if (py > maxY) maxY = py;
+                    }
+                }
+            }
+
+            if (sampledTotal == 0 || maskedCount < 8) return;
+            double frac = maskedCount / (double)sampledTotal;
+            double avgLum = lumSum / maskedCount;
+            // Only bake localized foil decals (< 18% of UV0) sitting on dark fabric (avgLum < 0.28)
+            if (frac < 0.0003 || frac > 0.18 || avgLum > 0.28) return;
+
+            int pad = Math.Max(4, step * 2);
+            int x0 = Math.Max(0, minX - pad), x1 = Math.Min(bw - 1, maxX + pad);
+            int y0 = Math.Max(0, minY - pad), y1 = Math.Min(bh - 1, maxY + pad);
+            float spanX = MathF.Max(1f, x1 - x0);
+            float spanY = MathF.Max(1f, y1 - y0);
+
+            bool hasExistingEmissive = matBuilder.GetChannel(KnownChannel.Emissive)?.Texture?.PrimaryImage is not null;
+            using var emissiveImg = !hasExistingEmissive ? new Image<Rgba32>(bw, bh, new Rgba32(0, 0, 0, 255)) : null;
+
+            for (int py = y0; py <= y1; py++)
+            {
+                int ty = Math.Clamp((int)((py + 0.5f) / bh * th), 0, th - 1);
+                float ny = (py - y0) / spanY;
+                for (int px = x0; px <= x1; px++)
+                {
+                    int tx = Math.Clamp((int)((px + 0.5f) / bw * tw), 0, tw - 1);
+                    var tp = tamImg[tx, ty];
+                    float m = Math.Clamp((tp.R * chR + tp.G * chG + tp.B * chB) / 255f, 0f, 1f);
+                    if (m <= 0.05f) continue;
+
+                    float nx = (px - x0) / spanX;
+                    // Smooth iridescent holographic foil palette (aqua cyan -> pearl lavender/pink -> vibrant sky cyan)
+                    float wave = 0.5f + 0.5f * MathF.Sin((nx * 1.6f + ny * 1.3f) * MathF.PI * 2f - 0.6f);
+                    float wave2 = 0.5f + 0.5f * MathF.Cos((nx * 2.2f - ny * 1.7f) * MathF.PI * 1.5f);
+                    float r = Math.Clamp(0.28f + 0.64f * wave2 * (0.45f + 0.55f * wave), 0f, 1f);
+                    float g = Math.Clamp(0.76f + 0.22f * (1f - wave2 * 0.45f), 0f, 1f);
+                    float b = Math.Clamp(0.92f + 0.08f * wave, 0f, 1f);
+
+                    // Boost crispness on thin outline / sparkle edges (0.15 < m < 0.75)
+                    float alpha = Math.Clamp(m * 1.15f, 0f, 1f);
+                    var bp = baseImg[px, py];
+                    byte outR = (byte)Math.Clamp(MathF.Round(bp.R * (1f - alpha) + r * 255f * alpha), 0, 255);
+                    byte outG = (byte)Math.Clamp(MathF.Round(bp.G * (1f - alpha) + g * 255f * alpha), 0, 255);
+                    byte outB = (byte)Math.Clamp(MathF.Round(bp.B * (1f - alpha) + b * 255f * alpha), 0, 255);
+                    baseImg[px, py] = new Rgba32(outR, outG, outB, bp.A);
+
+                    if (emissiveImg is not null)
+                    {
+                        emissiveImg[px, py] = new Rgba32(
+                            (byte)Math.Clamp(MathF.Round(r * 255f * alpha * 0.35f), 0, 255),
+                            (byte)Math.Clamp(MathF.Round(g * 255f * alpha * 0.35f), 0, 255),
+                            (byte)Math.Clamp(MathF.Round(b * 255f * alpha * 0.35f), 0, 255),
+                            255);
+                    }
+                }
+            }
+
+            using var ms = new MemoryStream();
+            baseImg.SaveAsPng(ms);
+            ImageBuilder bakedImg = ms.ToArray();
+            bakedImg.Name = $"{(existingImg.Name ?? rawMat.Name)}_ThinFilm";
+            matBuilder.WithChannelImage(KnownChannel.BaseColor, bakedImg);
+
+            if (emissiveImg is not null)
+            {
+                using var ems = new MemoryStream();
+                emissiveImg.SaveAsPng(ems);
+                ImageBuilder emIb = ems.ToArray();
+                emIb.Name = $"{rawMat.Name}_ThinFilmEmissive";
+                matBuilder.WithChannelImage(KnownChannel.Emissive, emIb);
+                matBuilder.WithEmissive(Vector3.One, 1.0f);
+            }
+        }
+        catch { }
+    }
     private static void ApplyMaterialParamPatch(
         MaterialBuilder builder,
         UMaterialInterface? rawMat,
@@ -9548,6 +9690,10 @@ public static class Program
             if (isSkinned && lod.ExtraUvs.Length > 0 && sectionRawMat is not null)
             {
                 TryBakeFlipbookFaceOntoMaterial(sectionRawMat, mat, lod, section, options);
+            }
+            if (isSkinned && sectionRawMat is not null)
+            {
+                TryBakeThinFilmFoilOntoMaterial(sectionRawMat, mat, options);
             }
 
             // Bake procedural Companion Eye shaders (MI_AnimalEyes_Parent_Global, MI_Companion_Eyes_Parent,
