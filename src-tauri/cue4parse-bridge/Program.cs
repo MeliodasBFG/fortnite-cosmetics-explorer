@@ -7538,6 +7538,7 @@ public static class Program
             }
 
             bool hasTwoEyeTiles = countTile0 >= 12 && countTile1 >= 12;
+            bool hasAnyUv1Tiles = countTile0 > 0 || countTile1 > 0 || countTile2 > 0;
             // When two eye tiles exist (u0_v0 + u1_v0) AND EyeAnimation.PupilMap is set, Flipbook.EyesTexture
             // is an alternate emote eye override (e.g. TrotUdon), NOT a base face overlay!
             bool bakeTwoTilePupils = hasTwoEyeTiles && (pupilTex is not null || hasProceduralUv1PupilParams);
@@ -7546,6 +7547,10 @@ public static class Program
                 eyeTex = null;
                 isDotFlipbookEye = false;
             }
+
+            // Skip UV1-based flipbook baking on sections whose UV1 is completely empty/zero (e.g. MI_SkipAbate_Eye inheriting M_MED_Banana_Body)
+            if (!hasAnyUv1Tiles && !hasEyeballColor)
+                return;
 
             if (eyeTex is null && mouthTex is null && browTex is null && !hasEyeballColor && !bakeTwoTilePupils)
                 return;
@@ -7577,7 +7582,12 @@ public static class Program
 
             using var baseImg = SixLabors.ImageSharp.Image.Load<Rgba32>(basePng);
             // Upscale tiny solid base textures (e.g. RoboKitty 8x8 T_SimpleBlack) so baked flipbook face is crisp!
-            bool isRoboScreen = texParams.ContainsKey("Flipbook") && !texParams.ContainsKey("Flipbook.EyesTexture");
+            // Never classify full-size character diffuse maps (e.g. Peely BananaFaces on 1024x1024 body diffuse) as RoboScreen!
+            bool isBananaFlipbook = eyeTex is not null && eyeTex.Name.Contains("BananaFaces", StringComparison.OrdinalIgnoreCase);
+            bool isRoboScreen = texParams.ContainsKey("Flipbook")
+                && !texParams.ContainsKey("Flipbook.EyesTexture")
+                && !isBananaFlipbook
+                && (baseImg.Width <= 64 && baseImg.Height <= 64);
             if (baseImg.Width < 512 || baseImg.Height < 512)
             {
                 baseImg.Mutate(x => x.Resize(512, 512));
@@ -7598,7 +7608,8 @@ public static class Program
 
             float GetS(string k, float def) => scalarParams.TryGetValue(k, out var v) && float.IsFinite(v) ? v : def;
 
-            bool hasEmissiveFlipbook = (GetS("Flipbook.ApplyEmissive", 0f) > 0.5f || vecParams.ContainsKey("FlipbookTint"))
+            bool hasEmissiveFlipbook = !isBananaFlipbook
+                && (GetS("Flipbook.ApplyEmissive", 0f) > 0.5f || (vecParams.ContainsKey("FlipbookTint") && isRoboScreen))
                 && eyeImg is not null;
             Vector3 emissiveTintSrgb = Vector3.One;
             if (vecParams.TryGetValue("FlipbookTint", out var fbTintRaw))
@@ -7752,14 +7763,17 @@ public static class Program
             {
                 ClassifySheetBackground(eyeImg, out bool wBg, out bool bBg);
                 var (detRows, detCols) = DetectFlipbookGridDimensions(eyeImg, 3, wBg, bBg);
-                int eyeRows = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesRowCount" : "FB_EyeRowCount", detRows));
-                int eyeCols = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesColumnCount" : "FB_EyeColumnCount", detCols));
+                float subImages = GetS("SubImages", 0f);
+                int fallbackGrid = subImages >= 2f ? (int)MathF.Round(subImages) : detRows;
+                int eyeRows = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesRowCount" : "FB_EyeRowCount", fallbackGrid));
+                int eyeCols = (int)MathF.Round(GetS(isDotFlipbookEye ? "Flipbook.EyesColumnCount" : "FB_EyeColumnCount", subImages >= 2f ? fallbackGrid : detCols));
                 eyeRows = Math.Clamp(eyeRows, 1, 8);
                 eyeCols = Math.Clamp(eyeCols, 1, 8);
 
                 int defaultEyeCell = 0;
                 if (vecParams.TryGetValue(isDotFlipbookEye ? "Flipbook.EyesRemap_0-3" : "FB_EyeRemap_0-3", out var eyeRemap))
                     defaultEyeCell = Math.Clamp((int)MathF.Round(eyeRemap.R), 0, eyeRows * eyeCols - 1);
+                // Peely BananaFaces (4x4): cell 0 is neutral smile; respect SubImages=4 and Flipbook scale/X/Y accurately!
 
                 // If default cell is empty OR pure-white sclera without pupils when Pupil_Color is expected (e.g. Towelie!),
                 // pick the first cell that contains genuine dark pupil pixels (e.g. Towelie cell 4: iconic purple lids + black pupils)!
@@ -8672,6 +8686,20 @@ public static class Program
             // Companion_OraclePlane: 5 stacked 3D eye expressions on Green vertex color (0.10 = default open eyes)
             channelMask = new Vector3(dvc.R, dvc.G, dvc.B);
             buckets.AddRange([0.15f, 0.20f, 0.25f, 0.30f, 0.35f, 0.40f, 0.45f, 0.50f]);
+        }
+
+        // Peely / Banana stacked 3D eye & eyebrow expression poses (M_MED_Banana_Body and all child skins such as
+        // Park Day Peely / Character_SkipAbate, Classic Peely, Agent Peely, Unpeely, etc.):
+        // R=0.30 is default open eyes; R=0.50 is blinking/squinting eyes; G=0.10/0.20/0.40 are 3D eyebrow expression poses
+        // hidden at rest pose when R_blink_pose / C_glabella_down_pose / C_glabella_up_pose / R_brow_up_pose == 0.
+        if (scalarParams.ContainsKey("R_blink_pose") && scalarParams.ContainsKey("C_glabella_down_pose"))
+        {
+            channelMask = new Vector3(1f, 1f, 0f);
+            foreach (var b in new[] { 0.10f, 0.20f, 0.40f, 0.50f })
+            {
+                if (!buckets.Any(existing => MathF.Abs(existing - b) < 0.01f))
+                    buckets.Add(b);
+            }
         }
 
         return buckets;
