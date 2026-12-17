@@ -157,7 +157,7 @@ pub fn game_record_to_cosmetic(rec: &GameCosmeticAssetRecord) -> CosmeticItem {
         variants: vec![],
         showcase_video: None,
         meta_tags: vec![],
-        added_at: None,
+        added_at: Some(chrono::Utc::now().to_rfc3339()),
         is_new: false,
         is_favorite: false,
         aliases_text: aliases,

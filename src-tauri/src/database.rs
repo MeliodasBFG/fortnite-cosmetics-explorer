@@ -956,7 +956,7 @@ impl Database {
             match sort_mode {
                 "name_asc" => "ORDER BY c.name COLLATE NOCASE ASC",
                 "name_desc" => "ORDER BY c.name COLLATE NOCASE DESC",
-                "newest" => "ORDER BY c.is_new DESC, c.added_at DESC, c.name ASC",
+                "newest" => "ORDER BY c.is_new DESC, COALESCE(c.added_at, c.updated_at) DESC, c.name ASC",
                 "rarity" => {
                     "ORDER BY CASE LOWER(c.rarity_value)
                         WHEN 'mythic' THEN 1
@@ -971,7 +971,7 @@ impl Database {
                         WHEN 'uncommon' THEN 6
                         ELSE 7 END ASC, c.name ASC"
                 }
-                _ => "ORDER BY c.is_new DESC, c.added_at DESC, c.name ASC",
+                _ => "ORDER BY c.is_new DESC, COALESCE(c.added_at, c.updated_at) DESC, c.name ASC",
             }
         };
 
