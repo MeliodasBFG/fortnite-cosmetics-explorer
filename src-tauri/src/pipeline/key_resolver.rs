@@ -10,16 +10,23 @@ use std::sync::Arc;
 
 pub const PROVIDER_LOCAL_CACHE: &str = "local_cache";
 pub const PROVIDER_FORTNITE_API: &str = "fortnite_api";
+pub const PROVIDER_OSIRION_GG: &str = "osirion_gg";
 pub const PROVIDER_DILLY_APIS: &str = "dilly_apis";
 pub const PROVIDER_UEDB_DEV: &str = "uedb_dev";
 pub const PROVIDER_DIPPYSHERE_ARCHIVE: &str = "dippyshere_archive";
+pub const PROVIDER_DIPPYSHERE_README: &str = "dippyshere_readme";
+pub const PROVIDER_FOURFINGER_HTML: &str = "fourfinger_html";
 pub const PROVIDER_FNLOOKUP_HTML: &str = "fnlookup_html";
 
 pub const DEFAULT_FORTNITE_API_AES_URL: &str = "https://fortnite-api.com/v2/aes?keyFormat=hex";
+pub const DEFAULT_OSIRION_GG_AES_URL: &str = "https://fnapi.osirion.gg/v1/aes";
 pub const DEFAULT_DILLY_APIS_AES_URL: &str = "https://export-service.dillyapis.com/v1/aes";
 pub const DEFAULT_UEDB_DEV_AES_URL: &str = "https://uedb.dev/svc/api/v1/fortnite/aes";
 pub const DEFAULT_DIPPYSHERE_ARCHIVE_URL: &str =
     "https://raw.githubusercontent.com/dippyshere/fortnite-aes-archive/master/api/archive/{build}.json";
+pub const DEFAULT_DIPPYSHERE_README_URL: &str =
+    "https://raw.githubusercontent.com/dippyshere/fortnite-aes-archive/master/readme.md";
+pub const DEFAULT_FOURFINGER_HTML_URL: &str = "https://4fingerstudios.com/Fortnite/AES";
 pub const DEFAULT_FNLOOKUP_HTML_URL: &str = "https://fnlookup.github.io/aes/";
 
 /// Dynamic pak AES key normalized to 64-character lowercase hex.
@@ -86,9 +93,12 @@ pub trait LocalKeyCache: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct KeyProviderEndpoints {
     pub fortnite_api_url: String,
+    pub osirion_gg_url: String,
     pub dilly_apis_url: String,
     pub uedb_dev_url: String,
     pub dippyshere_url: String,
+    pub dippyshere_readme_url: String,
+    pub fourfinger_url: String,
     pub fnlookup_url: String,
     pub api_key: Option<String>,
 }
@@ -97,9 +107,12 @@ impl Default for KeyProviderEndpoints {
     fn default() -> Self {
         Self {
             fortnite_api_url: DEFAULT_FORTNITE_API_AES_URL.to_string(),
+            osirion_gg_url: DEFAULT_OSIRION_GG_AES_URL.to_string(),
             dilly_apis_url: DEFAULT_DILLY_APIS_AES_URL.to_string(),
             uedb_dev_url: DEFAULT_UEDB_DEV_AES_URL.to_string(),
             dippyshere_url: DEFAULT_DIPPYSHERE_ARCHIVE_URL.to_string(),
+            dippyshere_readme_url: DEFAULT_DIPPYSHERE_README_URL.to_string(),
+            fourfinger_url: DEFAULT_FOURFINGER_HTML_URL.to_string(),
             fnlookup_url: DEFAULT_FNLOOKUP_HTML_URL.to_string(),
             api_key: None,
         }
@@ -277,9 +290,12 @@ impl<T: HttpTransport> KeyResolver<T> {
 
         let remote_providers = [
             PROVIDER_FORTNITE_API,
+            PROVIDER_OSIRION_GG,
             PROVIDER_DILLY_APIS,
             PROVIDER_UEDB_DEV,
             PROVIDER_DIPPYSHERE_ARCHIVE,
+            PROVIDER_DIPPYSHERE_README,
+            PROVIDER_FOURFINGER_HTML,
             PROVIDER_FNLOOKUP_HTML,
         ];
 
@@ -304,9 +320,12 @@ impl<T: HttpTransport> KeyResolver<T> {
 
             let fetched = match provider {
                 PROVIDER_FORTNITE_API => self.fetch_fortnite_api(target_build).await,
+                PROVIDER_OSIRION_GG => self.fetch_osirion_gg(target_build).await,
                 PROVIDER_DILLY_APIS => self.fetch_dilly_apis(target_build).await,
                 PROVIDER_UEDB_DEV => self.fetch_uedb_dev(target_build).await,
                 PROVIDER_DIPPYSHERE_ARCHIVE => self.fetch_dippyshere(target_build).await,
+                PROVIDER_DIPPYSHERE_README => self.fetch_dippyshere_readme(target_build).await,
+                PROVIDER_FOURFINGER_HTML => self.fetch_fourfinger_html(target_build).await,
                 PROVIDER_FNLOOKUP_HTML => self.fetch_fnlookup_html(target_build).await,
                 _ => unreachable!(),
             };
@@ -449,6 +468,14 @@ impl<T: HttpTransport> KeyResolver<T> {
             .map_err(ProviderFetchFailure::ParseOrUnavailable)
     }
 
+    async fn fetch_osirion_gg(
+        &self,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        self.fetch_simple_aes_json(PROVIDER_OSIRION_GG, &self.endpoints.osirion_gg_url, target_build)
+            .await
+    }
+
     async fn fetch_dilly_apis(
         &self,
         target_build: &str,
@@ -523,9 +550,17 @@ impl<T: HttpTransport> KeyResolver<T> {
         })?;
 
         let mut dynamic_keys = Vec::new();
-        if let Some(arr) = json.get("dynamicKeys").and_then(|v| v.as_array()) {
+        if let Some(arr) = json
+            .get("dynamicKeys")
+            .or_else(|| json.get("dynamicPaks"))
+            .and_then(|v| v.as_array())
+        {
             for item in arr {
-                let raw_key = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let raw_key = item
+                    .get("key")
+                    .or_else(|| item.get("aesKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
                 let Some(norm_key) = normalize_aes_key(raw_key) else {
                     continue;
                 };
@@ -553,6 +588,104 @@ impl<T: HttpTransport> KeyResolver<T> {
             main_key,
             dynamic_keys,
             provider: provider_name.to_string(),
+            fetched_at: Utc::now().to_rfc3339(),
+        })
+    }
+
+    async fn fetch_dippyshere_readme(
+        &self,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        if self.endpoints.dippyshere_readme_url.trim().is_empty() {
+            return Err(ProviderFetchFailure::ParseOrUnavailable(
+                "dippyshere_readme endpoint disabled".to_string(),
+            ));
+        }
+
+        let md = self
+            .http
+            .get_text(
+                PROVIDER_DIPPYSHERE_README,
+                Some(target_build),
+                &self.endpoints.dippyshere_readme_url,
+                &[],
+            )
+            .await
+            .map_err(ProviderFetchFailure::from_fetch_error)?;
+
+        for line in md.lines() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with('|') {
+                continue;
+            }
+            let cells: Vec<&str> = trimmed.split('|').map(str::trim).filter(|s| !s.is_empty()).collect();
+            if cells.len() < 2 {
+                continue;
+            }
+            if let Some(row_build) = extract_build_version(cells[0]) {
+                if row_build == target_build {
+                    let candidate_key = cells[1].trim_matches('`').trim();
+                    if let Some(norm) = normalize_aes_key(candidate_key) {
+                        return Ok(AesKeyBundle {
+                            build: target_build.to_string(),
+                            main_key: norm,
+                            dynamic_keys: Vec::new(),
+                            provider: PROVIDER_DIPPYSHERE_README.to_string(),
+                            fetched_at: Utc::now().to_rfc3339(),
+                        });
+                    }
+                }
+            }
+        }
+
+        Err(ProviderFetchFailure::ParseOrUnavailable(format!(
+            "dippyshere readme.md did not contain a valid 64-hex mainKey for build {}",
+            target_build
+        )))
+    }
+
+    async fn fetch_fourfinger_html(
+        &self,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        if self.endpoints.fourfinger_url.trim().is_empty() {
+            return Err(ProviderFetchFailure::ParseOrUnavailable(
+                "fourfinger_html endpoint disabled".to_string(),
+            ));
+        }
+
+        let html = self
+            .http
+            .get_text(
+                PROVIDER_FOURFINGER_HTML,
+                Some(target_build),
+                &self.endpoints.fourfinger_url,
+                &[],
+            )
+            .await
+            .map_err(ProviderFetchFailure::from_fetch_error)?;
+
+        let scraped = extract_aes_from_html(&html);
+        if let Some(ref page_build) = scraped.build {
+            if page_build != target_build {
+                return Err(ProviderFetchFailure::ParseOrUnavailable(format!(
+                    "4fingerstudios HTML reports build {} instead of requested {}",
+                    page_build, target_build
+                )));
+            }
+        }
+
+        let main_key = scraped.main_key.ok_or_else(|| {
+            ProviderFetchFailure::ParseOrUnavailable(
+                "4fingerstudios HTML did not contain a valid 64-hex mainKey".to_string(),
+            )
+        })?;
+
+        Ok(AesKeyBundle {
+            build: target_build.to_string(),
+            main_key,
+            dynamic_keys: filter_normalize_dynamic_keys(scraped.dynamic_keys),
+            provider: PROVIDER_FOURFINGER_HTML.to_string(),
             fetched_at: Utc::now().to_rfc3339(),
         })
     }

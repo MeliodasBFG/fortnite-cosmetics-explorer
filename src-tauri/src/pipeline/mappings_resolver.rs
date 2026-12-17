@@ -527,6 +527,60 @@ impl<T: HttpTransport> MappingsResolver<T> {
             }
         }
 
+        // 4b. Patch-day fallback: coherent same-major-season cached `.usmap` (e.g. 44.00.usmap for 44.10)
+        //     when ALL remote mappings APIs returned 404/unavailable (disabled in isolated tests)
+        if downloaded.is_none()
+            && self.allow_local_tool_discovery
+            && matches!(remote_failure, Some(MappingsError::ProviderUnavailable(_)) | None)
+        {
+            let target_major = detected_build.build.split('.').next().unwrap_or("");
+            if !target_major.is_empty() && self.config.cache_dir.is_dir() {
+                let mut candidates: Vec<PathBuf> = fs::read_dir(&self.config.cache_dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_file()
+                            && p.extension()
+                                .and_then(|e| e.to_str())
+                                .map(|s| s.eq_ignore_ascii_case("usmap"))
+                                .unwrap_or(false)
+                            && p.file_stem()
+                                .and_then(|s| s.to_str())
+                                .map(|s| s.starts_with(&format!("{}.", target_major)))
+                                .unwrap_or(false)
+                    })
+                    .collect();
+                candidates.sort();
+                candidates.reverse();
+                for cand in candidates {
+                    if let Ok(bytes) = fs::read(&cand) {
+                        if self
+                            .verify_usmap_coherence(
+                                &bytes,
+                                detected_build,
+                                &cand,
+                                PROVIDER_MAPPINGS_LOCAL_DISCOVERY,
+                            )
+                            .is_ok()
+                        {
+                            self.logger.warn(
+                                "mappings_same_major_fallback",
+                                Some(&detected_build.build),
+                                Some(PROVIDER_MAPPINGS_LOCAL_DISCOVERY),
+                                Some(&cand.to_string_lossy()),
+                                Some("Remote mappings APIs unavailable; using coherent same-season cached .usmap"),
+                            );
+                            downloaded = Some((bytes, PROVIDER_MAPPINGS_LOCAL_DISCOVERY));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
         let (usmap_bytes, chosen_provider) = match downloaded {
             Some(pair) => pair,
             None => {

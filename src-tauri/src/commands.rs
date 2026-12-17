@@ -1159,6 +1159,27 @@ pub async fn retry_content_pak(
                     }
                 }
             }
+            // 3. fnapi.osirion.gg/v1/aes (dynamicPaks: guid + aesKey)
+            if let Ok(resp) = http
+                .get(crate::pipeline::key_resolver::DEFAULT_OSIRION_GG_AES_URL)
+                .send()
+                .await
+            {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    let api_build = json
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .and_then(crate::pipeline::build_detector::extract_build_version)
+                        .unwrap_or_else(|| target_build.clone());
+                    if let Some(arr) = json.get("dynamicPaks").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            let guid = item.get("guid").and_then(|v| v.as_str()).unwrap_or("");
+                            let key = item.get("aesKey").and_then(|v| v.as_str()).unwrap_or("");
+                            let _ = dyn_store.upsert_key(&api_build, guid, key, "osirion_gg");
+                        }
+                    }
+                }
+            }
         }
     }
 
