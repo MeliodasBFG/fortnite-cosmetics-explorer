@@ -46,6 +46,7 @@ fn type_display_fallback(type_value: &str) -> &'static str {
         "backpack" => "Back Bling",
         "pickaxe" => "Pickaxe",
         "glider" => "Glider",
+        "sprite" => "Espíritu",
         "contrail" => "Contrail",
         "wrap" => "Wrap",
         "spray" => "Spray",

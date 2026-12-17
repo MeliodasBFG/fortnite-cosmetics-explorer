@@ -1087,6 +1087,8 @@ impl Database {
         );
         let pickaxes_count =
             count_query("SELECT COUNT(*) FROM cosmetics WHERE type_value = 'pickaxe'");
+        let sprites_count =
+            count_query("SELECT COUNT(*) FROM cosmetics WHERE type_value = 'sprite'");
         let accessories_count = count_query(
             "SELECT COUNT(*) FROM cosmetics WHERE type_value IN ('glider','contrail','wrap','music','loadingscreen','spray','emoji','toy','aura','shoe','sidekick','banner')",
         );
@@ -1134,6 +1136,7 @@ impl Database {
             emotes_count,
             backpacks_count,
             pickaxes_count,
+            sprites_count,
             accessories_count,
             favorites_count,
             new_cosmetics_count,
@@ -3090,6 +3093,7 @@ impl Database {
             "sidekick" => "Compañeros (Sidekicks)",
             "music" => "Música de sala",
             "contrail" => "Estelas",
+            "sprite" => "Espíritus",
             "toy" => "Juguetes",
             "loadingscreen" => "Pantallas de carga",
             "spray" => "Grafitis",

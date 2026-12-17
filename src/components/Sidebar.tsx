@@ -36,6 +36,7 @@ const NAV_ITEMS: NavItemDef[] = [
   { id: 'bailes', label: 'Bailes', icon: Music, badgeKey: 'emotesCount' },
   { id: 'mochilas', label: 'Mochilas', icon: Backpack, badgeKey: 'backpacksCount' },
   { id: 'picos', label: 'Picos', icon: Hammer, badgeKey: 'pickaxesCount' },
+  { id: 'espiritus', label: 'Espíritus', icon: Sparkles, badgeKey: 'spritesCount' },
   { id: 'accesorios', label: 'Accesorios', icon: Sparkles, badgeKey: 'accessoriesCount' },
   { id: 'estudio', label: 'Estudio de combinaciones', icon: Clapperboard, accent: true },
   { id: 'mapa', label: 'Mapa 2D', icon: MapIcon },

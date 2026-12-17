@@ -87,6 +87,7 @@ export type NavSection =
   | 'bailes'
   | 'mochilas'
   | 'picos'
+  | 'espiritus'
   | 'accesorios'
   | 'estudio'
   | 'mapa'
@@ -270,6 +271,7 @@ export interface DashboardStats {
   emotesCount: number;
   backpacksCount: number;
   pickaxesCount: number;
+  spritesCount?: number;
   accessoriesCount: number;
   favoritesCount: number;
   newCosmeticsCount: number;

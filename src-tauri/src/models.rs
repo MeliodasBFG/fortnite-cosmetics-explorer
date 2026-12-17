@@ -159,6 +159,7 @@ pub struct DashboardStats {
     pub emotes_count: usize,
     pub backpacks_count: usize,
     pub pickaxes_count: usize,
+    pub sprites_count: usize,
     pub accessories_count: usize,
     pub favorites_count: usize,
     pub new_cosmetics_count: usize,

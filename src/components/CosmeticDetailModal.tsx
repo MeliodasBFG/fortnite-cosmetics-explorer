@@ -20,6 +20,7 @@ import {
 import { getRarityPalette, type CosmeticItem, type CosmeticVariant } from '../types/cosmetics';
 import { tauriApi } from '../services/tauriApi';
 import { SkinViewer3D } from './SkinViewer3D';
+import { ContrailViewer3D } from './ContrailViewer3D';
 import { CosmeticAudioBar } from './CosmeticAudioBar';
 
 interface CosmeticDetailModalProps {
@@ -57,17 +58,19 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
     item &&
       (item.typeValue === 'wrap' ||
         (item.modelability !== 'non_modelable' &&
-          ['outfit', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'glider', 'shoe', 'toy', 'sidekick'].includes(
+          ['outfit', 'backpack', 'pet', 'petcarrier', 'pickaxe', 'glider', 'shoe', 'toy', 'sidekick', 'sprite'].includes(
             item.typeValue
           )))
   );
+  const isContrail = item?.typeValue === 'contrail';
+  const has3DPreview = isModelable3D || isContrail;
   const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
 
   useEffect(() => {
     let cancelled = false;
     setSelectedVariants({});
     setCompanionEmoteNonce(0);
-    setViewMode(isModelable3D ? '3d' : '2d');
+    setViewMode(has3DPreview ? '3d' : '2d');
     if (!item) {
       setResolvedVariants([]);
       return;
@@ -211,7 +214,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
         <div className="p-6 grid grid-cols-1 md:grid-cols-12 gap-6">
           {/* 3D Model Viewer / 2D Preview */}
           <div className="md:col-span-6 flex flex-col gap-3">
-            {isModelable3D && (
+            {has3DPreview && (
               <div className="flex items-center gap-1.5">
                 <button
                   onClick={() => setViewMode('3d')}
@@ -222,7 +225,7 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
                   }`}
                 >
                   <Box className="w-3.5 h-3.5" />
-                  <span>Modelo 3D del juego</span>
+                  <span>{isContrail ? 'Animación 3D (caída libre)' : 'Modelo 3D del juego'}</span>
                 </button>
                 <button
                   onClick={() => setViewMode('2d')}
@@ -261,7 +264,9 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
               </div>
             )}
 
-            {isModelable3D && viewMode === '3d' ? (
+            {isContrail && viewMode === '3d' ? (
+              <ContrailViewer3D contrail={item} />
+            ) : isModelable3D && viewMode === '3d' ? (
               <div className="h-[430px] w-full">
                 <SkinViewer3D
                   skin={item}
@@ -295,8 +300,11 @@ export const CosmeticDetailModal: React.FC<CosmeticDetailModalProps> = ({
               </div>
             )}
 
-            {/* Original Fortnite Game Audio (Music Packs, Pickaxes, Gliders, Emotes, Toys, Skins) */}
-            <CosmeticAudioBar cosmetic={item} autoPlay={item.typeValue === 'music'} />
+            {/* Original Fortnite Game Audio (Music Packs, Pickaxes, Gliders, Contrails, Emotes, Toys, Skins) */}
+            <CosmeticAudioBar
+              cosmetic={item}
+              autoPlay={item.typeValue === 'music' || item.typeValue === 'contrail'}
+            />
 
             {/* Action buttons */}
             <div className="flex flex-col gap-2">

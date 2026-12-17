@@ -1083,6 +1083,18 @@ public static class Program
             return false;
         }
 
+        if (lower.Contains("/spritedefinitions/"))
+        {
+            var fileName = Path.GetFileNameWithoutExtension(lower);
+            if (fileName.StartsWith("esd_") || fileName.StartsWith("eid_burntpeanut"))
+            {
+                typeValue = "sprite";
+                className = "ExtractableItemDefinition";
+                return true;
+            }
+            return false;
+        }
+
         if (lower.Contains("/cosmeticcompanions/content/assets/items/")
             && !lower.Contains("/junocosmeticcompanions/")
             && !lower.Contains("/reactfx/")
@@ -1429,6 +1441,12 @@ public static class Program
         // 2. Mesh or Cosmetic Item Definition -> collect base parts, apply requested ItemVariants, & export unified GLB
         var variantState = new VariantApplicationState();
         var parts = CollectCosmeticMeshParts(rootObj, req.VariantTags, variantState);
+        bool isSprite = rootObj.ExportType.Contains("ExtractableItemDefinition", StringComparison.OrdinalIgnoreCase)
+            || req.AssetPath.Contains("/SpriteDefinitions/", StringComparison.OrdinalIgnoreCase);
+        if (isSprite && parts.Count == 0)
+        {
+            CollectSpriteMeshParts(provider, rootObj, req.AssetPath, parts);
+        }
         if (parts.Count == 0)
         {
             WriteJson(new
@@ -1444,7 +1462,12 @@ public static class Program
         //            + Head UPoseAsset + DefaultFaceIdle_Frontend_Add facial idle + embedded skinFacePoses for Studio emotes!
         // - Companions/Sidekicks: AnimTableAsset -> LobbyIdle + CAS_*_Emote -> CompanionEmote + Interact/React/Action clips
         //                         + Companion UPoseAsset + Emote VFX/Props + dilating pupil_size eye shader curves!
+        // - Spirits (Sprites): genuine Sprite Creature idle/celebrate animation from Sprites_*/SpriteLibrary_*!
         UAnimationAsset? lobbyIdleAnim = null;
+        if (isSprite)
+        {
+            lobbyIdleAnim = ResolveSpriteIdleAnimation(provider, rootObj, req.AssetPath);
+        }
         UAnimationAsset? companionBasePoseAnim = null;
         UAnimationAsset? companionTailAnim = null;
         UAnimationAsset? companionEmoteAnim = null;
@@ -4627,6 +4650,147 @@ public static class Program
 
         var model = sceneBuilder.ToGltf2();
         model.SaveGLB(outputGlbPath);
+        return null;
+    }
+
+    private static void CollectSpriteMeshParts(
+        DefaultFileProvider provider,
+        UObject rootObj,
+        string assetPath,
+        List<ResolvedMeshPart> parts)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var normAsset = assetPath.Replace('\\', '/');
+        var dir = Path.GetDirectoryName(normAsset)?.Replace('\\', '/') ?? "";
+        var fileName = Path.GetFileNameWithoutExtension(normAsset);
+
+        // 1) Check sibling BP_SpawnAction_ConfigureSprite_* in the same SpriteDefinitions/<Folder>/ directory
+        //    (these Blueprints hold the exact USkeletalMesh + variant UMaterialInterface overrides such as Gold/Galaxy/Holofoil/Candy!)
+        var stemNoPrefix = fileName;
+        if (stemNoPrefix.StartsWith("ESD_", StringComparison.OrdinalIgnoreCase))
+            stemNoPrefix = stemNoPrefix[4..];
+        else if (stemNoPrefix.StartsWith("EID_", StringComparison.OrdinalIgnoreCase))
+            stemNoPrefix = stemNoPrefix[4..];
+
+        string? exactBpPath = null;
+        string? baseBpPath = null;
+        if (!string.IsNullOrWhiteSpace(dir))
+        {
+            foreach (var k in provider.Files.Keys)
+            {
+                if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var kn = k.Replace('\\', '/');
+                if (!kn.StartsWith(dir + "/", StringComparison.OrdinalIgnoreCase)) continue;
+                var fn = Path.GetFileNameWithoutExtension(kn);
+                if (!fn.Contains("ConfigureSprite", StringComparison.OrdinalIgnoreCase)) continue;
+                if (fn.EndsWith("_" + stemNoPrefix, StringComparison.OrdinalIgnoreCase)
+                    || fn.Contains(stemNoPrefix, StringComparison.OrdinalIgnoreCase))
+                {
+                    exactBpPath = kn[..^7];
+                    break;
+                }
+                if (baseBpPath is null && !fn.Contains("_Variant_", StringComparison.OrdinalIgnoreCase))
+                    baseBpPath = kn[..^7];
+            }
+        }
+
+        var chosenBp = exactBpPath ?? baseBpPath;
+        if (!string.IsNullOrWhiteSpace(chosenBp) && provider.TryLoadPackage(chosenBp, out var bpPkg))
+        {
+            foreach (var exp in bpPkg.GetExports())
+            {
+                ExtractMeshesFromBlueprint(exp, parts, seen);
+                if (parts.Count > 0) break;
+            }
+        }
+
+        // 2) Fallback: locate Sprite_<FolderOrStem>_Creature.uasset in SpriteLibrary_*/Content/Assets/Meshes/ or Sprites_*/
+        if (parts.Count == 0)
+        {
+            var folderName = Path.GetFileName(dir);
+            var baseStem = stemNoPrefix;
+            var vIdx = baseStem.IndexOf("_Variant", StringComparison.OrdinalIgnoreCase);
+            if (vIdx > 0) baseStem = baseStem[..vIdx];
+            var shortStem = baseStem.Replace("Sprite", "", StringComparison.OrdinalIgnoreCase).Trim('_');
+            var folderShort = folderName.Replace("Sprite", "", StringComparison.OrdinalIgnoreCase).Trim('_');
+
+            string? bestMeshPkg = null;
+            int bestScore = int.MinValue;
+            foreach (var k in provider.Files.Keys)
+            {
+                if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var kn = k.Replace('\\', '/');
+                if (!(kn.Contains("SpriteLibrary_", StringComparison.OrdinalIgnoreCase)
+                      || kn.Contains("Sprites_", StringComparison.OrdinalIgnoreCase)))
+                    continue;
+                if (!kn.Contains("/Meshes/", StringComparison.OrdinalIgnoreCase)) continue;
+                var fn = Path.GetFileNameWithoutExtension(kn);
+                if (fn.EndsWith("_Skeleton", StringComparison.OrdinalIgnoreCase)
+                    || fn.EndsWith("_Physics", StringComparison.OrdinalIgnoreCase)
+                    || fn.EndsWith("_AnimBlueprint", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                int score = 0;
+                if (fn.EndsWith("_Creature", StringComparison.OrdinalIgnoreCase)) score += 30;
+                if (shortStem.Length >= 3 && fn.Contains(shortStem, StringComparison.OrdinalIgnoreCase)) score += 100;
+                if (folderShort.Length >= 3 && fn.Contains(folderShort, StringComparison.OrdinalIgnoreCase)) score += 90;
+                if (score > bestScore && score >= 90)
+                {
+                    bestScore = score;
+                    bestMeshPkg = kn[..^7];
+                }
+            }
+
+            if (bestMeshPkg is not null && provider.TryLoadPackage(bestMeshPkg, out var mPkg))
+            {
+                var sk = mPkg.GetExports().OfType<USkeletalMesh>().FirstOrDefault();
+                if (sk is not null && seen.Add(sk.GetPathName()))
+                {
+                    parts.Add(new ResolvedMeshPart(sk.Name, "Body", 0, sk, null, new Dictionary<int, UMaterialInterface>(), null));
+                }
+                else
+                {
+                    var sm = mPkg.GetExports().OfType<UStaticMesh>().FirstOrDefault();
+                    if (sm is not null && seen.Add(sm.GetPathName()))
+                    {
+                        parts.Add(new ResolvedMeshPart(sm.Name, "Body", 0, null, sm, new Dictionary<int, UMaterialInterface>(), null));
+                    }
+                }
+            }
+        }
+    }
+
+    private static UAnimationAsset? ResolveSpriteIdleAnimation(
+        DefaultFileProvider provider,
+        UObject rootObj,
+        string assetPath)
+    {
+        // Prefer genuine Fortnite Sprite Creature idle/celebrate animations
+        string[] preferredPatterns =
+        {
+            "backpack_celebratea_water_sprite_water_creature",
+            "idleequiped_sprite_",
+            "settle_water_sprite_",
+            "backpack_crouch_water_sprite_"
+        };
+        foreach (var pat in preferredPatterns)
+        {
+            foreach (var k in provider.Files.Keys)
+            {
+                if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                var kn = k.Replace('\\', '/').ToLowerInvariant();
+                if (!kn.Contains(pat)) continue;
+                try
+                {
+                    if (provider.TryLoadPackage(k[..^7].Replace('\\', '/'), out var pkg))
+                    {
+                        var anim = pkg.GetExports().OfType<UAnimationAsset>().FirstOrDefault();
+                        if (anim is not null) return anim;
+                    }
+                }
+                catch { }
+            }
+        }
         return null;
     }
 
@@ -11826,6 +11990,110 @@ public static class Program
             }
         }
 
+        // 4b. Contrail -> root properties, NiagaraContrailEffect/ContrailEffect sound refs, /Sounds/Contrails/<stem>/,
+        // and fallback to Fortnite's genuine skydiving freefall loop so every contrail has real game audio.
+        if (exportType.Contains("Contrail", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var (prop, role, lbl, loop) in new[]
+            {
+                ("OpenSound", "open", "Inicio caída", false),
+                ("DeploySound", "open", "Inicio caída", false),
+                ("StartSound", "open", "Inicio caída", false),
+                ("LoopSound", "loop", "Caída libre", true),
+                ("AmbientSound", "loop", "Caída libre", true),
+                ("ContrailSound", "loop", "Caída libre", true),
+                ("Sound", "loop", "Caída libre", true)
+            })
+            {
+                if (TryLoadReferencedObject<UObject>(rootObj, prop, out var sObj) && sObj is not null)
+                    AddSoundObject(sObj, role, lbl, 0f, loop);
+            }
+
+            if (results.Count == 0)
+            {
+                ScanPropertiesForSounds(rootObj.Properties, "loop", "Caída libre", 0f, true, 0);
+            }
+
+            // Scan /Sounds/Contrails/ (or /Sounds/ containing contrail/skydive) matching the contrail stem
+            if (results.Count == 0)
+            {
+                var cStem = ExtractCosmeticStem(rootObj.Name).ToLowerInvariant();
+                if (cStem.StartsWith("trails_id_", StringComparison.Ordinal) && cStem.Length > 14)
+                {
+                    // e.g. Trails_ID_019_Rainbow -> rainbow
+                    var parts = cStem.Split('_');
+                    if (parts.Length >= 4) cStem = string.Join("_", parts[3..]);
+                }
+                if (cStem.Length >= 3)
+                {
+                    foreach (var k in provider.Files.Keys)
+                    {
+                        if (results.Count >= 6) break;
+                        if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                        var kn = k.Replace('\\', '/').ToLowerInvariant();
+                        if (!(kn.Contains("/sounds/contrails/") || (kn.Contains("/sounds/") && (kn.Contains("contrail") || kn.Contains("skydive")))))
+                            continue;
+                        if (!kn.Contains(cStem)) continue;
+                        try
+                        {
+                            var pkgPath = k[..^7].Replace('\\', '/');
+                            if (provider.TryLoadPackage(pkgPath, out var spkg))
+                            {
+                                foreach (var se in spkg.GetExports())
+                                {
+                                    if (se is USoundWave or USoundCue or UMetaUSoundSource)
+                                    {
+                                        var sn = se.Name.ToLowerInvariant();
+                                        bool isLoop = sn.Contains("loop") || sn.Contains("lp") || sn.Contains("freefall") || sn.Contains("ambient");
+                                        AddSoundObject(se, isLoop ? "loop" : "open", isLoop ? "Caída libre" : "Efecto estela", 0f, isLoop);
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+
+            // Guaranteed genuine Fortnite freefall contrail audio fallback when a contrail has no custom cue
+            if (results.Count == 0)
+            {
+                foreach (var fallbackPattern in new[]
+                {
+                    "contrail_freefall_loop",
+                    "/sounds/contrails/",
+                    "skydive_wind_loop",
+                    "freefall_loop"
+                })
+                {
+                    if (results.Count > 0) break;
+                    foreach (var k in provider.Files.Keys)
+                    {
+                        if (results.Count >= 2) break;
+                        if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                        var kn = k.Replace('\\', '/').ToLowerInvariant();
+                        if (!kn.Contains(fallbackPattern)) continue;
+                        try
+                        {
+                            var pkgPath = k[..^7].Replace('\\', '/');
+                            if (provider.TryLoadPackage(pkgPath, out var spkg))
+                            {
+                                foreach (var se in spkg.GetExports())
+                                {
+                                    if (se is USoundWave or USoundCue or UMetaUSoundSource)
+                                    {
+                                        AddSoundObject(se, "loop", "Caída libre (Fortnite)", 0f, true);
+                                        if (results.Count >= 2) break;
+                                    }
+                                }
+                            }
+                        }
+                        catch { }
+                    }
+                }
+            }
+        }
+
         // 4b. Pet Carriers (AthenaPetCarrierItemDefinition) -> DefaultPet -> PetSoundBank & CosmeticSoundLibraries
         if (TryLoadReferencedObject<UObject>(rootObj, "DefaultPet", out var petSoundDef) && petSoundDef is not null)
         {
@@ -11838,6 +12106,75 @@ public static class Program
                 AddSoundObject(libObj, "pet_sfx", "Sonido de mascota", 0f, false);
             }
             ScanPropertiesForSounds(petSoundDef.Properties, "pet_sfx", "Sonido de mascota", 0f, false, 0);
+        }
+
+        // 4d. Spirits / Sprites (ExtractableItemDefinition under SpriteLibrary_*/SpriteDefinitions/)
+        if (exportType.Contains("ExtractableItemDefinition", StringComparison.OrdinalIgnoreCase))
+        {
+            var rawStem = rootObj.Name;
+            if (rawStem.StartsWith("ESD_", StringComparison.OrdinalIgnoreCase)) rawStem = rawStem[4..];
+            var varIdx = rawStem.IndexOf("_Variant", StringComparison.OrdinalIgnoreCase);
+            if (varIdx > 0) rawStem = rawStem[..varIdx];
+            var cleanStem = rawStem.Replace("Sprite", "", StringComparison.OrdinalIgnoreCase).Trim('_').ToLowerInvariant();
+
+            // 1) Try Sprite-specific SoundLibrary / Audio folder under SpriteLibrary_*/Content/Assets/Audio/
+            if (cleanStem.Length >= 3)
+            {
+                foreach (var k in provider.Files.Keys)
+                {
+                    if (results.Count >= 4) break;
+                    if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                    var kn = k.Replace('\\', '/').ToLowerInvariant();
+                    if (!kn.Contains("/audio/") || !(kn.Contains("spritelibrary_") || kn.Contains("sprites_"))) continue;
+                    if (!kn.Contains(cleanStem)) continue;
+                    try
+                    {
+                        var pkgPath = k[..^7].Replace('\\', '/');
+                        if (provider.TryLoadPackage(pkgPath, out var spkg))
+                        {
+                            foreach (var se in spkg.GetExports())
+                            {
+                                if (se is USoundWave or USoundCue or UMetaUSoundSource)
+                                {
+                                    AddSoundObject(se, "sfx", "Voz / Efecto de Espíritu", 0f, false);
+                                    if (results.Count >= 4) break;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 2) Fallback: genuine shared Fortnite Sprite audio (Sprite_Air / Sprite_Water / Sprite_Shared)
+            if (results.Count == 0)
+            {
+                foreach (var k in provider.Files.Keys)
+                {
+                    if (results.Count >= 3) break;
+                    if (!k.EndsWith(".uasset", StringComparison.OrdinalIgnoreCase)) continue;
+                    var kn = k.Replace('\\', '/').ToLowerInvariant();
+                    if (!(kn.Contains("spriteboons_") || kn.Contains("spritelibrary_") || kn.Contains("sprites_airsprite") || kn.Contains("sprites_watersprite")))
+                        continue;
+                    if (!kn.Contains("/audio/") && !kn.Contains("/sounds/")) continue;
+                    try
+                    {
+                        var pkgPath = k[..^7].Replace('\\', '/');
+                        if (provider.TryLoadPackage(pkgPath, out var spkg))
+                        {
+                            foreach (var se in spkg.GetExports())
+                            {
+                                if (se is USoundWave or USoundCue or UMetaUSoundSource)
+                                {
+                                    AddSoundObject(se, "sfx", "Sonido de Espíritu (Fortnite)", 0f, false);
+                                    if (results.Count >= 3) break;
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
         }
 
         // 4c. Standalone Companions / Sidekicks (CosmeticCompanionItemDefinition)

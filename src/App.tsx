@@ -467,6 +467,7 @@ export function App() {
 
           {(activeSection === 'mochilas' ||
             activeSection === 'picos' ||
+            activeSection === 'espiritus' ||
             activeSection === 'accesorios') && (
             <CategoryPage
               mode={activeSection}

@@ -10,7 +10,7 @@ import {
 } from '../components/AdvancedFiltersBar';
 
 interface CategoryPageProps {
-  mode: 'mochilas' | 'picos' | 'accesorios';
+  mode: 'mochilas' | 'picos' | 'espiritus' | 'accesorios';
   onSelectCosmetic: (item: CosmeticItem) => void;
   onToggleFavorite: (item: CosmeticItem) => void;
   onSendToStudio?: (item: CosmeticItem) => void;
@@ -75,7 +75,9 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
         ? backpackSubType
         : mode === 'picos'
           ? 'pickaxe'
-          : subType;
+          : mode === 'espiritus'
+            ? 'sprite'
+            : subType;
 
     const timer = setTimeout(() => {
       tauriApi
@@ -116,6 +118,10 @@ export const CategoryPage: React.FC<CategoryPageProps> = ({
     picos: {
       title: 'Picos',
       desc: 'Herramientas de recolección con sus estilos, conjuntos y series.',
+    },
+    espiritus: {
+      title: 'Espíritus',
+      desc: 'Espíritus (Sprites) con sus modelos 2D y 3D, variantes, animaciones y sonidos originales.',
     },
     accesorios: {
       title: 'Accesorios',
