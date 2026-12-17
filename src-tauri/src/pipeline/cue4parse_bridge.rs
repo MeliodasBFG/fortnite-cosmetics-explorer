@@ -600,10 +600,13 @@ pub fn ensure_embedded_bridge_extracted() -> Result<PathBuf, String> {
                 .map(|b| format!("{:02x}", b))
                 .collect();
 
-            let bin_dir = dirs::data_local_dir()
+            let short_hash = &expected_hash[..expected_hash.len().min(12)];
+            let bin_root = dirs::data_local_dir()
                 .unwrap_or_else(std::env::temp_dir)
                 .join("FortniteCosmeticsExplorer")
                 .join("bin");
+            // Content-addressed subdir prevents Windows file-lock failures when replacing a running Cue4ParseBridge.exe
+            let bin_dir = bin_root.join(short_hash);
             std::fs::create_dir_all(&bin_dir)
                 .map_err(|e| format!("failed creating portable bridge dir: {}", e))?;
 

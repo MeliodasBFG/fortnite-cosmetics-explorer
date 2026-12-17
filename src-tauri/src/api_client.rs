@@ -9,6 +9,7 @@ use std::time::Duration;
 const FORTNITE_API_BR_ES: &str = "https://fortnite-api.com/v2/cosmetics/br?language=es";
 const FORTNITE_API_BR_EN: &str = "https://fortnite-api.com/v2/cosmetics/br?language=en";
 const FORTNITE_API_NEW_ES: &str = "https://fortnite-api.com/v2/cosmetics/new?language=es";
+const OSIRION_COSMETICS_ES: &str = "https://fnapi.osirion.gg/v1/cosmetics?lang=es";
 
 #[derive(Debug, Deserialize)]
 struct ApiResponse<T> {
@@ -509,14 +510,145 @@ pub fn parse_enrichment_from_api_json(
     Ok(enrichments)
 }
 
-/// Fetches optional external metadata enrichment from `fortnite-api.com`.
+/// Parses external metadata enrichment entries from `https://fnapi.osirion.gg/v1/cosmetics?lang=es`.
+/// Used automatically as a Day-0 fallback/supplement when `fortnite-api.com` has not published the latest patch yet.
+pub fn parse_enrichment_from_osirion_json(
+    es_json: &str,
+) -> Result<Vec<ExternalCosmeticEnrichment>, String> {
+    #[derive(Debug, Deserialize)]
+    struct OsirionResponse {
+        #[serde(default)]
+        cosmetics: Vec<OsirionCosmeticRaw>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct OsirionCosmeticRaw {
+        id: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+        #[serde(rename = "type", default)]
+        cosmetic_type: Option<OsirionNamed>,
+        #[serde(default)]
+        rarity: Option<OsirionNamed>,
+        #[serde(default)]
+        set: Option<OsirionSet>,
+        #[serde(default)]
+        series: Option<OsirionSeries>,
+        #[serde(default)]
+        introduction: Option<OsirionIntro>,
+        #[serde(rename = "iconUrl", default)]
+        icon_url: Option<String>,
+        #[serde(rename = "smallIconUrl", default)]
+        small_icon_url: Option<String>,
+        #[serde(rename = "gameplayTags", default)]
+        gameplay_tags: Vec<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct OsirionNamed {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct OsirionSet {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(rename = "partOf", default)]
+        part_of: Option<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct OsirionSeries {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        colors: Vec<String>,
+    }
+    #[derive(Debug, Deserialize)]
+    struct OsirionIntro {
+        #[serde(default)]
+        id: Option<String>,
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(rename = "introducedIn", default)]
+        introduced_in: Option<String>,
+    }
+
+    let parsed: OsirionResponse = serde_json::from_str(es_json)
+        .map_err(|e| format!("failed parsing Osirion ES JSON: {}", e))?;
+
+    let clean_name = |opt: Option<String>| -> Option<String> {
+        let s = opt?;
+        let t = s.trim();
+        if t.is_empty()
+            || t.eq_ignore_ascii_case("null")
+            || t.eq_ignore_ascii_case("tbd")
+            || t.eq_ignore_ascii_case("none")
+        {
+            None
+        } else {
+            Some(t.to_string())
+        }
+    };
+
+    let mut out = Vec::with_capacity(parsed.cosmetics.len());
+    for raw in parsed.cosmetics {
+        let name = clean_name(raw.name);
+        if name.is_none() && raw.description.is_none() && raw.icon_url.is_none() {
+            continue;
+        }
+        let (intro_season, intro_text) = match raw.introduction {
+            Some(intro) => (intro.id, intro.introduced_in.or(intro.text)),
+            None => (None, None),
+        };
+        out.push(ExternalCosmeticEnrichment {
+            id: raw.id,
+            name: name.clone(),
+            name_en: name,
+            description: raw.description,
+            type_display: raw.cosmetic_type.and_then(|t| t.name),
+            rarity_display: raw.rarity.and_then(|r| r.name.or(r.id)),
+            series_backend: raw.series.as_ref().and_then(|s| s.id.clone()),
+            series_display: raw.series.as_ref().and_then(|s| s.name.clone()),
+            series_colors: raw
+                .series
+                .as_ref()
+                .map(|s| s.colors.clone())
+                .unwrap_or_default(),
+            set_value: raw.set.as_ref().and_then(|s| s.name.clone()),
+            set_backend: raw.set.as_ref().and_then(|s| s.id.clone()),
+            set_text: raw.set.as_ref().and_then(|s| s.part_of.clone()),
+            intro_chapter: None,
+            intro_season,
+            intro_text,
+            icon_url: raw.icon_url,
+            small_icon_url: raw.small_icon_url,
+            featured_url: None,
+            lego_url: None,
+            variants: Vec::new(),
+            showcase_video: None,
+            meta_tags: raw.gameplay_tags,
+            added_at: None,
+            price_vbucks: None,
+        });
+    }
+    Ok(out)
+}
+
+/// Fetches optional external metadata enrichment from `fortnite-api.com` and supplements any
+/// missing Day-0 patch items (Spanish name, description, rarity, set, season) from `fnapi.osirion.gg`.
 /// NEVER used to create cosmetic inventory entries — only enriches existing game-extracted cosmetics.
 pub async fn fetch_external_metadata_enrichment(
     api_key: Option<&str>,
     timeout: Duration,
 ) -> Result<Vec<ExternalCosmeticEnrichment>, String> {
     let client = reqwest::Client::builder()
-        .timeout(timeout)
+        .timeout(timeout.max(Duration::from_secs(20)))
         .user_agent("FortniteCosmeticsExplorer/1.1 (MetadataEnrichment)")
         .build()
         .map_err(|e| format!("failed creating enrichment HTTP client: {}", e))?;
@@ -527,23 +659,51 @@ pub async fn fetch_external_metadata_enrichment(
         req_es = req_es.header("Authorization", k);
         req_en = req_en.header("Authorization", k);
     }
+    let req_osirion = client.get(OSIRION_COSMETICS_ES);
 
-    let (es_res, en_res) = tokio::join!(req_es.send(), req_en.send());
-    let es_resp = es_res.map_err(|e| format!("enrichment request failed: {}", e))?;
-    if !es_resp.status().is_success() {
-        return Err(format!("enrichment API returned HTTP {}", es_resp.status()));
+    let (es_res, en_res, osirion_res) =
+        tokio::join!(req_es.send(), req_en.send(), req_osirion.send());
+
+    let mut enrichments: Vec<ExternalCosmeticEnrichment> = Vec::new();
+    let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    if let Ok(es_resp) = es_res {
+        if es_resp.status().is_success() {
+            if let Ok(es_text) = es_resp.text().await {
+                let en_text = match en_res {
+                    Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
+                    _ => None,
+                };
+                if let Ok(primary) = parse_enrichment_from_api_json(&es_text, en_text.as_deref()) {
+                    for item in primary {
+                        seen_ids.insert(item.id.to_ascii_lowercase());
+                        enrichments.push(item);
+                    }
+                }
+            }
+        }
     }
-    let es_text = es_resp
-        .text()
-        .await
-        .map_err(|e| format!("failed reading enrichment ES body: {}", e))?;
 
-    let en_text = match en_res {
-        Ok(resp) if resp.status().is_success() => resp.text().await.ok(),
-        _ => None,
-    };
+    // Supplement Day-0 / missing items with official Spanish metadata from Osirion
+    if let Ok(os_resp) = osirion_res {
+        if os_resp.status().is_success() {
+            if let Ok(os_text) = os_resp.text().await {
+                if let Ok(extra) = parse_enrichment_from_osirion_json(&os_text) {
+                    for item in extra {
+                        if seen_ids.insert(item.id.to_ascii_lowercase()) {
+                            enrichments.push(item);
+                        }
+                    }
+                }
+            }
+        }
+    }
 
-    parse_enrichment_from_api_json(&es_text, en_text.as_deref())
+    if enrichments.is_empty() {
+        return Err("all external metadata enrichment providers failed (fortnite-api.com + osirion.gg)".to_string());
+    }
+
+    Ok(enrichments)
 }
 
 #[cfg(test)]
