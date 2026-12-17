@@ -313,6 +313,7 @@ pub fn run() {
             commands::get_storage_info,
             commands::get_pipeline_status,
             commands::trigger_pipeline_resolve,
+            commands::apply_manual_aes_key,
             commands::resolve_cosmetic_3d_model,
             commands::get_cosmetic_variants,
             commands::get_model_export_status,

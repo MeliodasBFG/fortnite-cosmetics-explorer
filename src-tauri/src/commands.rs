@@ -811,6 +811,115 @@ pub async fn trigger_pipeline_resolve(
     Ok(outcome)
 }
 
+/// Validates a user-pasted 64-hex main AES key against the installed Fortnite `.pak` files
+/// via `KeyValidator` + `MappingsResolver`, and atomically publishes it via `ConfigAdapter`.
+/// Never bypasses `KeyValidator`: invalid keys are rejected without modifying config.
+#[tauri::command]
+pub async fn apply_manual_aes_key(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    main_key: String,
+) -> Result<PipelineStatus, String> {
+    let normalized = crate::pipeline::key_resolver::normalize_aes_key(&main_key).ok_or_else(|| {
+        "Clave AES inválida: debe tener exactamente 64 caracteres hexadecimales (con o sin prefijo 0x).".to_string()
+    })?;
+
+    let mut overrides = BuildDetectionOverrides::default();
+    overrides.game_dir = state.env_config.game_dir.clone();
+    if overrides.game_dir.is_none() {
+        if let Ok(settings) = state.db.get_settings() {
+            if let Some(manual) = settings.manual_fortnite_path {
+                if !manual.trim().is_empty() {
+                    overrides.game_dir = Some(PathBuf::from(manual));
+                }
+            }
+        }
+    }
+
+    let detector = BuildDetector::new(state.logger.clone());
+    let detected = detector.detect(&overrides).ok_or_else(|| {
+        "No se detectó la instalación local de Fortnite para validar la clave.".to_string()
+    })?;
+
+    let adapter = ConfigAdapter::new(
+        state.env_config.config_path.clone(),
+        Some(Arc::clone(&state.db)),
+        state.logger.clone(),
+    );
+    let existing_dynamic_keys = adapter
+        .read_current()
+        .ok()
+        .flatten()
+        .filter(|c| c.build == detected.build)
+        .map(|c| c.dynamic_keys)
+        .unwrap_or_default();
+
+    let bundle = crate::pipeline::key_resolver::AesKeyBundle {
+        build: detected.build.clone(),
+        main_key: normalized,
+        dynamic_keys: existing_dynamic_keys,
+        provider: "manual_user".to_string(),
+        fetched_at: chrono::Utc::now().to_rfc3339(),
+    };
+
+    let validator = crate::pipeline::key_validator::KeyValidator::new(
+        Arc::clone(&state.cue4parse_backend),
+        state.logger.clone(),
+    );
+    let validated_key = validator
+        .validate(&detected, &bundle)
+        .map_err(|e| {
+            format!(
+                "La clave AES no descifra los archivos .pak de tu Fortnite ({}): {}",
+                detected.build, e
+            )
+        })?;
+
+    let transport = AppReqwestTransport(Arc::new(ReqwestTransport::new()?));
+    let http = crate::pipeline::http_client::ResilientHttpClient::new(
+        transport,
+        std::time::Duration::from_millis(state.env_config.http_timeout_ms),
+        state.logger.clone(),
+    );
+    let mappings_dir = state
+        .db_path
+        .parent()
+        .map(|p| p.join("cache").join("mappings"))
+        .unwrap_or_else(|| PathBuf::from("cache").join("mappings"));
+    let mappings_resolver = crate::pipeline::mappings_resolver::MappingsResolver::new(
+        http,
+        Arc::clone(&state.quarantine),
+        crate::pipeline::mappings_resolver::MappingsResolverConfig {
+            mappings_index_url: crate::pipeline::mappings_resolver::DEFAULT_MAPPINGS_API_URL
+                .to_string(),
+            cache_dir: mappings_dir,
+        },
+        state.logger.clone(),
+    );
+    let validated_pair = mappings_resolver
+        .resolve_and_pair(&detected, validated_key)
+        .await
+        .map_err(|e| {
+            format!(
+                "La clave AES es válida, pero falló la verificación de mappings (.usmap) para {}: {}",
+                detected.build, e
+            )
+        })?;
+
+    adapter
+        .publish(&validated_pair)
+        .map_err(|e| format!("Error guardando la configuración AES: {}", e))?;
+    let _ = crate::pipeline::key_resolver::LocalKeyCache::put_for_build(
+        &crate::database::SqliteKeyCache::new(Arc::clone(&state.db)),
+        &bundle,
+    );
+
+    let orchestrator = build_orchestrator(&state)?;
+    let status = orchestrator.status();
+    let _ = app.emit("pipeline-resolved", &status);
+    Ok(status)
+}
+
 /// Hard-priority 3D model resolution for the UI viewers.
 /// Never blocks the UI thread: serves Tier 1/2 cache immediately, queues asynchronous
 /// CUE4Parse glTF extraction on the dedicated ExportWorker when a game mesh exists and

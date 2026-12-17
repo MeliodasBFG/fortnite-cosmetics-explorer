@@ -10,10 +10,12 @@ use std::sync::Arc;
 
 pub const PROVIDER_LOCAL_CACHE: &str = "local_cache";
 pub const PROVIDER_FORTNITE_API: &str = "fortnite_api";
+pub const PROVIDER_DILLY_APIS: &str = "dilly_apis";
 pub const PROVIDER_DIPPYSHERE_ARCHIVE: &str = "dippyshere_archive";
 pub const PROVIDER_FNLOOKUP_HTML: &str = "fnlookup_html";
 
 pub const DEFAULT_FORTNITE_API_AES_URL: &str = "https://fortnite-api.com/v2/aes?keyFormat=hex";
+pub const DEFAULT_DILLY_APIS_AES_URL: &str = "https://export-service.dillyapis.com/v1/aes";
 pub const DEFAULT_DIPPYSHERE_ARCHIVE_URL: &str =
     "https://raw.githubusercontent.com/dippyshere/fortnite-aes-archive/master/api/archive/{build}.json";
 pub const DEFAULT_FNLOOKUP_HTML_URL: &str = "https://fnlookup.github.io/aes/";
@@ -82,6 +84,7 @@ pub trait LocalKeyCache: Send + Sync {
 #[derive(Debug, Clone)]
 pub struct KeyProviderEndpoints {
     pub fortnite_api_url: String,
+    pub dilly_apis_url: String,
     pub dippyshere_url: String,
     pub fnlookup_url: String,
     pub api_key: Option<String>,
@@ -91,6 +94,7 @@ impl Default for KeyProviderEndpoints {
     fn default() -> Self {
         Self {
             fortnite_api_url: DEFAULT_FORTNITE_API_AES_URL.to_string(),
+            dilly_apis_url: DEFAULT_DILLY_APIS_AES_URL.to_string(),
             dippyshere_url: DEFAULT_DIPPYSHERE_ARCHIVE_URL.to_string(),
             fnlookup_url: DEFAULT_FNLOOKUP_HTML_URL.to_string(),
             api_key: None,
@@ -269,6 +273,7 @@ impl<T: HttpTransport> KeyResolver<T> {
 
         let remote_providers = [
             PROVIDER_FORTNITE_API,
+            PROVIDER_DILLY_APIS,
             PROVIDER_DIPPYSHERE_ARCHIVE,
             PROVIDER_FNLOOKUP_HTML,
         ];
@@ -294,6 +299,7 @@ impl<T: HttpTransport> KeyResolver<T> {
 
             let fetched = match provider {
                 PROVIDER_FORTNITE_API => self.fetch_fortnite_api(target_build).await,
+                PROVIDER_DILLY_APIS => self.fetch_dilly_apis(target_build).await,
                 PROVIDER_DIPPYSHERE_ARCHIVE => self.fetch_dippyshere(target_build).await,
                 PROVIDER_FNLOOKUP_HTML => self.fetch_fnlookup_html(target_build).await,
                 _ => unreachable!(),
@@ -435,6 +441,91 @@ impl<T: HttpTransport> KeyResolver<T> {
 
         parse_dippyshere_archive_json(&text, target_build)
             .map_err(ProviderFetchFailure::ParseOrUnavailable)
+    }
+
+    async fn fetch_dilly_apis(
+        &self,
+        target_build: &str,
+    ) -> Result<AesKeyBundle, ProviderFetchFailure> {
+        if self.endpoints.dilly_apis_url.trim().is_empty() {
+            return Err(ProviderFetchFailure::ParseOrUnavailable(
+                "dilly_apis endpoint disabled".to_string(),
+            ));
+        }
+
+        let body = self
+            .http
+            .get_text(
+                PROVIDER_DILLY_APIS,
+                Some(target_build),
+                &self.endpoints.dilly_apis_url,
+                &[],
+            )
+            .await
+            .map_err(ProviderFetchFailure::from_fetch_error)?;
+
+        let json: serde_json::Value = serde_json::from_str(&body).map_err(|e| {
+            ProviderFetchFailure::ParseOrUnavailable(format!("malformed dilly_apis JSON: {}", e))
+        })?;
+
+        if let Some(ver_raw) = json.get("version").and_then(|v| v.as_str()) {
+            if let Some(parsed_build) = extract_build_version(ver_raw) {
+                if parsed_build != target_build {
+                    return Err(ProviderFetchFailure::ParseOrUnavailable(format!(
+                        "dilly_apis reports build {} instead of requested {}",
+                        parsed_build, target_build
+                    )));
+                }
+            }
+        }
+
+        let main_key_raw = json
+            .get("mainKey")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                ProviderFetchFailure::ParseOrUnavailable(
+                    "dilly_apis response missing mainKey".to_string(),
+                )
+            })?;
+        let main_key = normalize_aes_key(main_key_raw).ok_or_else(|| {
+            ProviderFetchFailure::ParseOrUnavailable(
+                "dilly_apis mainKey is not valid 64-hex".to_string(),
+            )
+        })?;
+
+        let mut dynamic_keys = Vec::new();
+        if let Some(arr) = json.get("dynamicKeys").and_then(|v| v.as_array()) {
+            for item in arr {
+                let raw_key = item.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                let Some(norm_key) = normalize_aes_key(raw_key) else {
+                    continue;
+                };
+                let guid = item
+                    .get("guid")
+                    .or_else(|| item.get("pakGuid"))
+                    .and_then(|v| v.as_str())
+                    .map(normalize_pak_guid)
+                    .unwrap_or_else(|| "00000000000000000000000000000000".to_string());
+                let filename = item
+                    .get("name")
+                    .or_else(|| item.get("pakFilename"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                dynamic_keys.push(DynamicAesKey {
+                    pak_filename: filename,
+                    pak_guid: guid,
+                    key: norm_key,
+                });
+            }
+        }
+
+        Ok(AesKeyBundle {
+            build: target_build.to_string(),
+            main_key,
+            dynamic_keys,
+            provider: PROVIDER_DILLY_APIS.to_string(),
+            fetched_at: Utc::now().to_rfc3339(),
+        })
     }
 
     async fn fetch_fnlookup_html(

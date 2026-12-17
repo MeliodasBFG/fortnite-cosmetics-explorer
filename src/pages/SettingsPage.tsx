@@ -16,6 +16,7 @@ import {
   Clock,
   Activity,
   Keyboard,
+  KeyRound,
   DownloadCloud,
   GitBranch,
   Loader2,
@@ -75,6 +76,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [savingRepo, setSavingRepo] = useState(false);
   const [checkingAppUpdate, setCheckingAppUpdate] = useState(false);
   const [localAppUpdate, setLocalAppUpdate] = useState<AppUpdateInfo | null>(appUpdateInfo);
+  const [manualAesKey, setManualAesKey] = useState('');
+  const [applyingManualAes, setApplyingManualAes] = useState(false);
   const [viewerHotkeys, setViewerHotkeysState] = useState<ViewerHotkeysMap>(() =>
     getAllViewerHotkeys()
   );
@@ -118,6 +121,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     tauriApi.getStorageInfo().then(setStorage).catch(() => {});
     tauriApi.getPipelineStatus().then(setPipelineStatus).catch(() => {});
     tauriApi.getGithubUpdateRepo().then(setGithubRepo).catch(() => {});
+  };
+
+  const handleApplyManualAes = async () => {
+    const trimmed = manualAesKey.trim();
+    if (!trimmed) return;
+    setApplyingManualAes(true);
+    try {
+      const updatedStatus = await tauriApi.applyManualAesKey(trimmed);
+      setPipelineStatus(updatedStatus);
+      setManualAesKey('');
+      onNotify(
+        'Clave AES validada y aplicada',
+        `Clave aplicada para Fortnite ${updatedStatus.publishedBuild ?? updatedStatus.detectedBuild ?? ''}.`,
+        'success'
+      );
+      onSettingsSaved();
+    } catch (err) {
+      onNotify('Clave AES rechazada', String(err), 'error');
+    } finally {
+      setApplyingManualAes(false);
+    }
   };
 
   const handleSaveGithubRepo = async () => {
@@ -622,6 +646,45 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     </div>
                   );
                 })}
+              </div>
+            </div>
+
+            {/* Manual AES Key (Optional, always validated via KeyValidator) */}
+            <div className="p-3.5 rounded-xl bg-slate-950/80 border border-slate-800 space-y-2.5">
+              <div className="flex items-start gap-2.5">
+                <KeyRound className="w-4 h-4 text-cyan-400 mt-0.5 shrink-0" />
+                <div>
+                  <div className="font-bold text-slate-200">
+                    Clave AES manual (opcional, validada antes de guardar)
+                  </div>
+                  <div className="text-slate-400 mt-0.5">
+                    Si sale un parche nuevo y ya tienes la mainKey (64 caracteres hex) antes de que
+                    se publique en las APIs, pégala aquí. La app la validará contra tus .pak con
+                    CUE4Parse antes de aplicarla.
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  type="text"
+                  value={manualAesKey}
+                  onChange={(e) => setManualAesKey(e.target.value)}
+                  placeholder="0x... (64 caracteres hexadecimales)"
+                  className="flex-1 min-w-[260px] px-3 py-2 rounded-xl bg-slate-900 border border-slate-700 text-xs font-mono text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-cyan-400/60"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleApplyManualAes()}
+                  disabled={applyingManualAes || manualAesKey.trim().length < 64}
+                  className="px-3.5 py-2 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/35 border border-cyan-400/50 text-cyan-100 text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                >
+                  {applyingManualAes ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <KeyRound className="w-3.5 h-3.5" />
+                  )}
+                  <span>{applyingManualAes ? 'Validando…' : 'Validar y aplicar'}</span>
+                </button>
               </div>
             </div>
 

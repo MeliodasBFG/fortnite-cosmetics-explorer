@@ -217,6 +217,9 @@ export const tauriApi = {
   triggerPipelineResolve: (force = true): Promise<CycleOutcome> =>
     invoke('trigger_pipeline_resolve', { force }),
 
+  applyManualAesKey: (mainKey: string): Promise<PipelineStatus> =>
+    invoke('apply_manual_aes_key', { mainKey }),
+
   resolveCosmetic3DModel: (
     cosmeticId: string,
     queueIfMissing = true,

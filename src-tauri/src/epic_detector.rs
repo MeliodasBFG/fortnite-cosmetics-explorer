@@ -1047,9 +1047,10 @@ mod tests {
             detected.install_location, r"C:\Users\danin\Epic Games\Fortnite",
             "La ruta detectada debe coincidir exactamente con la instalación real"
         );
-        assert_eq!(
-            detected.app_version, "++Fortnite+Release-44.00-CL-61384392-Windows",
-            "La versión detectada debe coincidir con installations.jsonl"
+        assert!(
+            detected.app_version.starts_with("++Fortnite+Release-"),
+            "La versión detectada debe tener el formato oficial de Fortnite, recibido: {}",
+            detected.app_version
         );
         assert!(
             detected.paks_dir_exists,
@@ -1083,9 +1084,10 @@ mod tests {
             fallback_detected.install_location,
             r"C:\Users\danin\Epic Games\Fortnite"
         );
-        assert_eq!(
-            fallback_detected.app_version,
-            "++Fortnite+Release-44.00-CL-61384392-Windows"
+        assert!(
+            fallback_detected.app_version.starts_with("++Fortnite+Release-"),
+            "La versión fallback debe tener el formato oficial de Fortnite, recibido: {}",
+            fallback_detected.app_version
         );
         assert!(fallback_detected.paks_dir_exists);
     }

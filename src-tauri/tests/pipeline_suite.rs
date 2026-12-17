@@ -455,6 +455,7 @@ async fn test_key_resolver_chain_quarantine_fixtures_and_altered_html() {
     let transport = FixtureHttpTransport::default();
     let endpoints = KeyProviderEndpoints {
         fortnite_api_url: "https://fixture.local/aes".to_string(),
+        dilly_apis_url: String::new(),
         dippyshere_url: "https://fixture.local/dippyshere.json".to_string(),
         fnlookup_url: "https://fixture.local/fnlookup.html".to_string(),
         api_key: None,
@@ -1218,6 +1219,7 @@ async fn test_watcher_debounce_24h_stability_degradation_and_exit_codes() {
         },
         key_endpoints: KeyProviderEndpoints {
             fortnite_api_url: api_url.to_string(),
+            dilly_apis_url: String::new(),
             dippyshere_url: dippy_url.to_string(),
             fnlookup_url: fn_url.to_string(),
             api_key: None,
